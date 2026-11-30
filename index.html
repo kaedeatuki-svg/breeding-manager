@@ -32690,7 +32690,7 @@ function renderSemen() {
         <div style="flex:1;min-width:0;">
           <div style="font-size:15px;font-weight:900;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${isLow ? '<span style="color:var(--danger);">🚨</span>' : ''}
-            ${s.name}
+            ${s.name}${s.hidden ? '<span style="font-size:11px;color:var(--muted);font-weight:400;">（ふだん使わない）</span>' : ''}
             ${s.breed ? `<span style="font-size:11px;font-weight:700;background:${s.breed==='褐毛'?'#3b0000':s.breed==='黒毛'?'#111827':'#1e293b'};border:1px solid ${s.breed==='褐毛'?'#7f1d1d':s.breed==='黒毛'?'#374151':'#334155'};color:${s.breed==='褐毛'?'#fca5a5':s.breed==='黒毛'?'#d1d5db':'#94a3b8'};padding:1px 7px;border-radius:4px;">${s.breed==='褐毛'?'🟥':'⬛'} ${s.breed}</span>` : ''}
           </div>
           ${s.lot?`<div style="font-size:11px;color:var(--muted);">精液の略号: ${s.lot}</div>`:''}
@@ -32743,6 +32743,7 @@ function renderSemen() {
         <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
           <button class="btn btn-primary" style="font-size:12px;flex:1;" onclick="openRestock('${s.id}')">📦 入荷・補充</button>
           <button class="btn btn-secondary" style="font-size:12px;flex:1;" onclick="openEditSemen('${s.id}')">✏ 編集</button>
+          ${_semPickOn() ? `<button class="btn btn-secondary" style="font-size:12px;flex:1;" onclick="toggleSemenHidden('${s.id}')">${s.hidden ? '👁 また使う' : '🙈 ふだん使わない'}</button>` : ''}
           ${s.breed === '褐毛' || s.breed === '黒毛' ? `<button onclick="openSireLine('${s.id}')" style="background:none;border:1px solid var(--border);color:var(--muted);font-size:12px;padding:7px 12px;border-radius:8px;cursor:pointer;">🧬 ${_stEsc(sireLineOf(s) || '系統')}</button>` : ''}
           <button onclick="openUseRecord('semen','${s.id}')" style="background:#0a1a2a;border:1px solid var(--info);color:var(--info);font-size:12px;padding:7px 12px;border-radius:8px;cursor:pointer;">📝 使用記録</button>
           <button onclick="confirmDeleteSemen('${s.id}')" style="background:none;border:1px solid var(--danger);color:var(--danger);font-size:12px;padding:7px 12px;border-radius:8px;cursor:pointer;">削除</button>
@@ -33110,6 +33111,8 @@ function manualUseSemen(id) {
 const SEMEN_PRESET = [{"name": "光晴重", "breed": "褐毛", "lot": "176", "sireCert": "10203780020", "regOrg": "日　あ", "regNo": "高８９"}, {"name": "鶴光重", "breed": "褐毛", "lot": "162", "sireCert": "10504605039", "regOrg": "日　あ", "regNo": "高８５"}, {"name": "春山都", "breed": "褐毛", "lot": "177", "sireCert": "10204121358", "regOrg": "日　あ", "regNo": "高９０"}, {"name": "幸泉", "breed": "褐毛", "lot": "189", "sireCert": "10841333831", "regOrg": "日　あ", "regNo": "繁殖１８３"}, {"name": "弦球", "breed": "褐毛", "lot": "193", "sireCert": "11371138576", "regOrg": "日　あ", "regNo": "高９３"}, {"name": "菊鶴ETI", "breed": "褐毛", "lot": "184", "sireCert": "平成23熊本県1第26号", "regOrg": "日　あ", "regNo": "繁殖１７０"}, {"name": "光重球磨", "breed": "褐毛", "lot": "155", "sireCert": "平成17熊本県1第37号", "regOrg": "日　あ", "regNo": "繁殖９１"}, {"name": "重川6の4", "breed": "褐毛", "lot": "170", "sireCert": "平22熊本県1第9号", "regOrg": "日　あ", "regNo": "繁殖139"}, {"name": "奈津百合55", "breed": "黒毛"}, {"name": "貴隼桜", "breed": "黒毛"}, {"name": "福之姫", "breed": "黒毛"}, {"name": "若百合", "breed": "黒毛"}, {"name": "勝早桜5", "breed": "黒毛"}, {"name": "北美津久", "breed": "黒毛"}, {"name": "福之鶴", "breed": "黒毛"}, {"name": "奈緑", "breed": "黒毛"}, {"name": "勝奈", "breed": "黒毛"}, {"name": "福勝鶴", "breed": "黒毛", "lot": "1154", "sireCert": "11508740078", "regOrg": "全国和牛登録協会", "regNo": "黒15576"}, {"name": "勝俊桜", "breed": "黒毛"}, {"name": "博紅葉", "breed": "黒毛", "lot": "321"}, {"name": "哲重", "breed": "黒毛"}, {"name": "暁之藤", "breed": "黒毛", "lot": "043"}, {"name": "福栄豊", "breed": "褐毛", "lot": "201", "regOrg": "日本あか牛登録協会"}, {"name": "貴隼桜♂", "breed": "黒毛", "lot": "1061SY"}, {"name": "知恵久♀", "breed": "黒毛", "lot": "1045SX"}, {"name": "第二光晴", "breed": "褐毛", "lot": "204", "sireCert": "11465042512", "regOrg": "日　あ", "regNo": "繁殖２２３"}, {"name": "光重球磨七", "breed": "褐毛", "lot": "200"}, {"name": "春山栄", "breed": "褐毛", "lot": "194"}, {"name": "重波泉", "breed": "褐毛", "lot": "197"}, {"name": "咲早桜5", "breed": "黒毛", "lot": "345", "sireCert": "11581882665", "regOrg": "全国和牛登録協会", "regNo": "黒原6341"}, {"name": "菊波泉ET", "breed": "褐毛", "lot": "207", "sireCert": "11556659940", "regOrg": "日　あ", "regNo": "繁殖２４０"}, {"name": "第一光晴", "breed": "褐毛", "lot": "199S", "sireCert": "11353657613", "regOrg": "日　あ", "regNo": "繁殖２１２"}, {"name": "清金幸", "breed": "黒毛", "lot": "1239", "sireCert": "11397359177", "regOrg": "全国和牛登録協会", "regNo": "黒15816"}, {"name": "茂之姫", "breed": "黒毛", "lot": "1225", "sireCert": "11609510938", "regOrg": "全国和牛登録協会", "regNo": "黒15813"}, {"name": "菊光丸", "breed": "褐毛", "lot": "163"}, {"name": "第二弦光", "breed": "褐毛", "lot": "165"}, {"name": "第四弦光", "breed": "褐毛", "lot": "168"}, {"name": "光利", "breed": "褐毛", "lot": "172"}, {"name": "重波弦ET", "breed": "褐毛", "lot": "209", "sireCert": "11605260684", "regOrg": "日　あ", "regNo": "繁殖248"}, {"name": "白之鶴", "breed": "黒毛", "lot": "P黒1231", "sireCert": "11354764808", "regOrg": "全国和牛登録協会", "regNo": "黒15880"}];
 function _semNoStock() { return !!(window.FARM_CFG && FARM_CFG.semenNoStock); }
 function _semCounts(s) { return !_semNoStock() || !!(s && s.stockKnown); }
+function _semPickOn() { return _semPresetOn(); }   // 種付けの画面：よく使う順・6つ・検索（小原さん・長島さんはまだ前のまま）
+function toggleSemenHidden(id) { const s = semenInventory.find(x => x.id === id); if (!s) return; s.hidden = !s.hidden; if (!s.hidden) delete s.hidden; save(); renderSemen(); }
 function _semPresetOn() { const C = window.FARM_CFG || {}; return C.role !== 'vet' && !/^(obara|nagashima)$/.test(C.farmId || ''); }
 function _semE(v) { return String(v == null ? '' : v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 function _semFormPrep(s) {
@@ -37642,7 +37645,7 @@ function _syncAfterLocalChange() {
 }
 // ★ 2026/11/15：古い版の画面を開いたままの端末があると、その端末が古い記録で上書き・削除してしまうことがある。
 //   クラウドに「いちばん新しい版の番号」を置き、それより古い版の画面は自動で開き直す（10分に1回まで）
-const APP_BUILD = '2026113005';
+const APP_BUILD = '2026113006';
 window.APP_BUILD = APP_BUILD;   // 同期のようすの画面などで使う
 window._syncBaseOf = k => _syncBase[k];
 function _checkAppBuild(remote, dbRef) {
@@ -39910,13 +39913,29 @@ html.nui #page-home #barn-board{margin-bottom:0 !important;}
     const br = x => x.breed === '褐毛' ? 0 : x.breed === '黒毛' ? 1 : 2;
     return L.slice().sort((a, b) => ((b.stock || 0) > 0) - ((a.stock || 0) > 0) || br(a) - br(b) || String(a.name).localeCompare(String(b.name), 'ja'));
   }
+  // ★ 2026/11/30：精液のボタン。よく使う順（この牛の品種・最近3か月の授精簿）、最初は6つ、検索の欄、ふだん使わない種は検索したときだけ
+  function _semUse90() { const T = today(), m = {}; try { _semOwnRecs(addDays(T, -90), T).forEach(r => { if (!r.isET) { const k = _semKeyAI(r.s); m[k] = (m[k] || 0) + 1; } }); } catch (e) {} return m; }
+  function semBtns(c, A, L0) {
+    let L = L0;
+    if (_semPickOn()) {
+      const q = String(A.q || '').trim(), U = _semUse90();
+      const hit = x => { const n = String(x.name || ''), l = String(x.lot || ''); return n.includes(q) || (l && l.includes(q)) || n.toLowerCase().includes(q.toLowerCase()); };
+      if (q) L = semenList(c.id).concat(semenInventory.filter(x => !semenList(c.id).includes(x))).filter(hit);
+      else L = L0.filter(x => !x.hidden || x.id === A.semen);
+      L = L.slice().sort((a, b) => (U[_semKeyAI(b.name)] || 0) - (U[_semKeyAI(a.name)] || 0) || (b.id === A.semen) - (a.id === A.semen) || String(a.name).localeCompare(String(b.name), 'ja'));
+      if (!q && !A.more && L.length > 6) { const top = L.slice(0, 6); const sel = L.find(x => x.id === A.semen); if (sel && !top.includes(sel)) top.push(sel); A._rest = L.length - top.length; L = top; } else A._rest = 0;
+    } else A._rest = 0;
+    const body = L.map(s => { const on = A.semen === s.id; return `<button onclick="nuiAI({semen:'${jsq(s.id)}',manual:''})" style="display:flex;justify-content:space-between;align-items:center;height:46px;padding:0 12px;border-radius:8px;font-size:15px;font-weight:700;text-align:left;border:1px solid ${on ? '#22c55e' : '#2a3050'};background:${on ? '#14532d' : '#1e2333'};color:${on ? '#4ade80' : '#e2e8f0'};cursor:pointer;font-family:inherit;"><span>${on ? '✓' : '　'} ${esc(s.name)}</span>${_semCounts(s) ? `<span style="font-size:12px;font-weight:500;color:${(s.stock || 0) <= 3 ? '#f59e0b' : '#94a3b8'};">のこり ${s.stock || 0}本</span>` : ''}</button>`; }).join('') || `<div style="font-size:12px;color:#94a3b8;">${_semNoStock() ? 'ふだん使う精液が入っていません（🥚 種・胚在庫 →「＋ 登録」で入れられます）' : '在庫に精液がありません'}</div>`;
+    return body + (A._rest > 0 ? `<button class="nui-chip" style="margin-top:2px;" onclick="nuiAI({more:true})">ほかの種も出す（あと${A._rest}種）</button>` : (_semPickOn() && A.more && !A.q ? `<button class="nui-chip" style="margin-top:2px;" onclick="nuiAI({more:false})">よく使う6つだけにする</button>` : ''));
+  }
+  window.S_nuiSemQ = v => { S.ai.q = v; const el = document.getElementById('nui-sem-list'); const c = cowOf(S.cow); if (el && c) { const all = semenList(c.id), inStock = all.filter(s => (s.stock || 0) > 0 || !_semCounts(s)); el.innerHTML = semBtns(c, S.ai, S.ai.showAll ? all : inStock); } };
   function vAI() {
     const c = cowOf(S.cow), T = today();
     if (!S.ai) {
       const li = lastIns(c); const L = semenList(c.id).filter(s => (s.stock || 0) > 0 || !_semCounts(s));
       let pre = '';
       try { const t = tasks.find(x => x.cowId === c.id && !x.done && x.date <= T && /授精|AI/.test(x.action || '') && x.memo); const m = t && String(t.memo).match(/精液:([^／\s]+)/); if (m) { const s = L.find(x => x.name === m[1]); if (s) pre = s.id; } } catch (e) {}
-      S.ai = { day: 0, date: T, time: new Date().getHours() < 12 ? 0 : 1, semen: pre, manual: '', count: 1, op: '', chips: [], memo: '', showAll: false, fb: false, donor: false };
+      S.ai = { day: 0, date: T, time: new Date().getHours() < 12 ? 0 : 1, semen: pre, manual: '', count: 1, op: '', chips: [], memo: '', showAll: false, fb: false, donor: false, q: '', more: false };
     }
     const A = S.ai;
     const all = semenList(c.id), inStock = all.filter(s => (s.stock || 0) > 0 || !_semCounts(s));
@@ -39933,7 +39952,7 @@ html.nui #page-home #barn-board{margin-bottom:0 !important;}
           ${A.day === 2 ? `<input type="date" class="nui-in" style="margin-top:6px;" value="${A.date}" onchange="nuiAI({date:this.value})">` : ''}
           <div style="display:flex;gap:6px;margin-top:6px;"><button class="${chip(A.time === 0)}" onclick="nuiAI({time:0})">☀ 朝</button><button class="${chip(A.time === 1)}" onclick="nuiAI({time:1})">🌙 夕</button></div></div>
         <div class="nui-box"><div class="nui-lb">🥚 精液（${_semNoStock() ? 'ふだん使う精液' : '在庫から'} ・ この牛の品種だけ）</div>
-          <div style="display:flex;flex-direction:column;gap:6px;">${L.map(s => { const on = A.semen === s.id; return `<button onclick="nuiAI({semen:'${jsq(s.id)}',manual:''})" style="display:flex;justify-content:space-between;align-items:center;height:46px;padding:0 12px;border-radius:8px;font-size:15px;font-weight:700;text-align:left;border:1px solid ${on ? '#22c55e' : '#2a3050'};background:${on ? '#14532d' : '#1e2333'};color:${on ? '#4ade80' : '#e2e8f0'};cursor:pointer;font-family:inherit;"><span>${on ? '✓' : '　'} ${esc(s.name)}</span>${_semCounts(s) ? `<span style="font-size:12px;font-weight:500;color:${(s.stock || 0) <= 3 ? '#f59e0b' : '#94a3b8'};">のこり ${s.stock || 0}本</span>` : ''}</button>`; }).join('') || `<div style="font-size:12px;color:#94a3b8;">${_semNoStock() ? 'ふだん使う精液が入っていません（🥚 種・胚在庫 →「＋ 登録」で入れられます）' : '在庫に精液がありません'}</div>`}</div>
+          ${_semPickOn() ? `<input class="nui-in" id="nui-sem-q" placeholder="🔍 種雄牛名・略号でさがす" value="${esc(A.q || '')}" oninput="S_nuiSemQ(this.value)" style="margin-bottom:6px;">` : ''}<div id="nui-sem-list" style="display:flex;flex-direction:column;gap:6px;">${semBtns(c, A, L)}</div>
           ${inStock.length < all.length ? `<button class="nui-chip" style="margin-top:8px;" onclick="nuiAI({showAll:${!A.showAll}})">${A.showAll ? '在庫のあるものだけ' : '在庫0本のものも出す'}</button>` : ''}
           <div class="nui-lb" style="margin-top:12px;">✏ 在庫にない精液（農家さんの持ち込み・ほかから借りたものなど）</div>
           <input class="nui-in" placeholder="種雄牛名を手入力（在庫はへりません）" value="${esc(A.manual)}" oninput="S_nuiManual(this.value)"></div>
