@@ -12661,7 +12661,7 @@ function _vfQty(name, wt, fixed, kr) { const x = VF_DRUGS[name] || {}; const dd 
 function _vfHiddenG(name) { const id = _vfDrugIdByName(name); const x = id ? _vfData().drugs[id] : null; return !x || !!x.hidden; }
 function _vfWhen(G, g, S) {
   if (!g.when) return true;
-  return g.when.every(([k, v]) => { if (k === 'ecoli') return _vfEcoli() === (v === 'y'); if (k === 'ecsus') return _vfEcSuspect() === (v === 'y'); if (k === 'cocci') return _vfCocci() === (v === 'y'); if (k === 'dx') return (v === 'none') === !(_vfEcoli() || _vfCocci()); const i = G.findIndex(x => x.k === k); if (i < 0) return v === 'a' ? false : true; const x = G[i];
+  return g.when.every(([k, v]) => { if (k === 'ecoli') return _vfEcoli() === (v === 'y'); if (k === 'ecsus') return _vfEcLikely() === (v === 'y'); if (k === 'cocci') return _vfCocci() === (v === 'y'); if (k === 'dx') return (v === 'none') === !(_vfEcoli() || _vfCocci()); const i = G.findIndex(x => x.k === k); if (i < 0) return v === 'a' ? false : true; const x = G[i];
     if (x.t === 'pick') { const pv = S[i] == null ? x.def : S[i]; const nm = (pv == null || pv === 'x') ? '' : x.o[pv]; return v[0] === '!' ? nm !== v.slice(1) : nm === v; }
     if (x.t !== 'pair') return x._b ? v === 'b' : v === 'a'; return (S[i] || 'a') === v; });
 }
@@ -12943,10 +12943,11 @@ function _vfGeriDays() {   // この牛の下痢の治療が何日前から続�
 }
 // ★ 2026/12/02：「可能性がある原因」のいちばん上が大腸菌なら、押さなくてもマルボにする（「アンピシリン か OTC に戻す」で戻せる＝dx 'no'）
 function _vfEcTop() { try { const rk = _vfGdxRank(); return !!(rk[0] && rk[0].x.id === 'ecoli'); } catch (e) { return false; } }
-function _vfEcAuto() { const dx = (_vfF || {}).dx || ''; return !dx && _vfEcSuspect() && _vfEcTop(); }
-function _vfEcoli() { const dx = (_vfF || {}).dx || ''; if (dx === 'no') return false; if (dx === 'ecoli') return _vfEcSuspect(); return _vfEcAuto(); }
+function _vfEcLikely() { return _vfEcSuspect() || _vfEcTop(); }   // ★ 条件（生後5日以内で高熱など）に当てはまるか、当てはまりの1番目が大腸菌
+function _vfEcAuto() { const dx = (_vfF || {}).dx || ''; return !dx && _vfEcTop(); }
+function _vfEcoli() { const dx = (_vfF || {}).dx || ''; if (dx === 'no') return false; if (dx === 'ecoli') return _vfEcLikely(); return _vfEcAuto(); }
 function _vfCocci() { return (_vfF || {}).dx === 'cocci' && _vfCoSuspect(); }
-function _vfDxReset() { const F = _vfF; if (!F) return; if ((F.dx === 'ecoli' || F.dx === 'no') && !_vfEcSuspect()) F.dx = ''; if (F.dx === 'cocci' && !_vfCoSuspect()) F.dx = ''; }
+function _vfDxReset() { const F = _vfF; if (!F) return; if ((F.dx === 'ecoli' || F.dx === 'no') && !_vfEcLikely()) F.dx = ''; if (F.dx === 'cocci' && !_vfCoSuspect()) F.dx = ''; }
 function vfEc(k) { _vfSnap(); const F = _vfF; F.ec = Object.assign({}, F.ec || {}); const nv = !F.ec[k]; if (nv) VF_ECG.concat(VF_SEV).forEach(g => { if ((g.one || g.one2) && g.k.some(([q]) => q === k)) g.k.forEach(([q]) => { F.ec[q] = false; }); }); F.ec[k] = nv; _vfDxReset(); F.sel = {}; _vfBuild(); renderFarmVet(); }
 function vfDx(v) { _vfSnap(); _vfF.dx = v || ''; { const z = VF_DZ.find(x => x.id === 'geri'); if (v && v !== 'no' && z && z.alt && _vfSrcFarm(z) && !_vfDxGroup(z, v, true)) _vfF.src = 'clinic'; } /* 農場のいつもの薬にないときは、小原家畜診療所の治療パターンにする */ _vfF.sel = {}; _vfBuild(); renderFarmVet(); }
 function vfEcOk(v) { vfDx(v ? 'ecoli' : ''); }
@@ -12964,7 +12965,7 @@ function _vfEcHTML() {
       : `<button type="button" onclick="vfDx('ecoli')" style="width:100%;margin-top:6px;padding:9px;border-radius:9px;border:1px solid #ef4444;background:transparent;color:#fca5a5;font-weight:800;font-size:13px;cursor:pointer;">${E(label)}にする</button>`)
     : F.dx === key ? `<div style="display:flex;gap:6px;align-items:center;margin-top:6px;font-size:12px;color:#fca5a5;">✓ ${E(label)}にしています<button type="button" class="st-act" onclick="vfDx('')">もとに戻す</button></div>` : `<button type="button" onclick="vfDx('${key}')" style="width:100%;margin-top:6px;padding:9px;border-radius:9px;border:1px solid #ef4444;background:transparent;color:#fca5a5;font-weight:800;font-size:13px;cursor:pointer;">${E(label)}にする</button>`;
   let out = ''; const R = [];
-  if (_vfEcSuspect()) { const dr = _vfEcDrugs(); R.push(['ecoli', rec(`大腸菌性の下痢が${_vfEcStrong() ? '強く' : ''}疑われます。${E(dr)}を推奨します。`, '', btn('ecoli', dr))]); }
+  if (_vfEcLikely()) { const dr = _vfEcDrugs(); R.push(['ecoli', rec(`大腸菌性の下痢が${_vfEcStrong() ? '強く' : ''}疑われます。${E(dr)}を推奨します。`, '', btn('ecoli', dr))]); }
   if (_vfCoSuspect()) { const dr = _vfDxDrugs('cocci') || 'コクシジウムの薬'; R.push(['cocci', rec(`コクシジウムが疑われます。${E(dr)}を推奨します。`, '合併症もあるので、抗生剤（アンピシリン か OTC）は外さずに使います。貧血で鉄剤を使うときは、OTCは使えないのでアンピシリンにします。', btn('cocci', dr))]); }
   if (_vfCrSuspect()) R.push(['crypto', rec('クリプトスポリジウムが疑われます。', '抗生剤は効きません。水分（電解質）と保温が大事です。ほかの子牛にうつりやすいので離して、器具はよく洗ってください（ふつうの消毒薬が効きにくい）。ぐったりしたら獣医さんへ。')]);
   if (_vfViSuspect()) R.push(['virus', rec('ウイルス（ロタ・コロナ）が疑われます。', '抗生剤は効きません。水分（電解質）と保温が大事です。ほかの子牛にうつりやすいので離してください。')]);
@@ -38986,7 +38987,7 @@ function _syncAfterLocalChange() {
 }
 // ★ 2026/11/15：古い版の画面を開いたままの端末があると、その端末が古い記録で上書き・削除してしまうことがある。
 //   クラウドに「いちばん新しい版の番号」を置き、それより古い版の画面は自動で開き直す（10分に1回まで）
-const APP_BUILD = '2026120183';
+const APP_BUILD = '2026120184';
 window.APP_BUILD = APP_BUILD;   // 同期のようすの画面などで使う
 window._syncBaseOf = k => _syncBase[k];
 function _checkAppBuild(remote, dbRef) {
