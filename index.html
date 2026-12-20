@@ -14671,7 +14671,7 @@ function saveBarnEditor() {
     cows.concat(retiredCows || []).forEach(c => (c.events || []).forEach(e => { if (e.type === 'move' && ren[e.to]) e.to = ren[e.to]; }));
     calves.forEach(c => (c.moves || []).forEach(mv => { if (ren[mv.to]) mv.to = ren[mv.to]; }));
   }
-  farmTargets._barns = names;
+  farmTargets._barns = names; _barnsCache = null;
   { const cb = farmTargets._calfBarn || (window.FARM_CFG && FARM_CFG.calfBarn); if (Array.isArray(cb)) { if (cb.some(x => ren[x])) farmTargets._calfBarn = cb.map(x => ren[x] || x); } else if (cb && ren[cb]) farmTargets._calfBarn = ren[cb]; }
   farmTargets._barnHideEmpty = !!_be.hideEmpty;
   save(); try { renderAll(); } catch (e) {} renderBarnBoard();
@@ -15101,14 +15101,34 @@ function _etShareText(farm) {
 //   ・農家さん → 獣医さん：牛の一覧（耳標・名前・個体識別番号・生年月日・品種）… share/<合いことば>/herd
 //   ・獣医さん → 農家さん：その農家の牛への移植の記録（📤 農家に渡す と同じ中身）… share/<合いことば>/et/<農家の合いことば>
 //   クラウドの設定に "share": { "$t": { ".read": true, ".write": "auth != null" } } を書き足してもらう
-function _shareToken() { if (!farmTargets._shareToken) { farmTargets._shareToken = 's' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36); save(); } return farmTargets._shareToken; }
+/* ★ 2026/12/19：つなぐ場所の番号（share/○○）が途中で変わり（小原さん …t0fgos → …lz2p66）、長島さんのツールが前の場所を読み続けて届かなかった。
+   ・一度使った番号は、この端末（localStorage）とクラウドの設定（farmTargets._shareTokens）の両方に覚えておく
+   ・置くときは、覚えている番号すべてに置く（前の番号でつないだ農家さんにも届く）
+   ・番号を変えない：設定に番号がないときも、まずこの端末が覚えている番号を使い、どちらにもないときだけ新しく作る */
+function _shareTokensAll() {
+  let loc = []; try { loc = JSON.parse(localStorage.getItem('_shareTokensSeen') || '[]') || []; } catch (e) {}
+  const all = [farmTargets._shareToken, ...(farmTargets._shareTokens || []), ...loc].filter(x => typeof x === 'string' && /^s[0-9a-z]{6,}$/.test(x));
+  return [...new Set(all)].slice(0, 6);
+}
+function _shareToken() {
+  if (!farmTargets._shareToken) {
+    const known = _shareTokensAll();
+    farmTargets._shareToken = known[0] || ('s' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36)); save();
+  }
+  const t = farmTargets._shareToken, all = _shareTokensAll();
+  try { const loc = JSON.parse(localStorage.getItem('_shareTokensSeen') || '[]') || []; if (!loc.includes(t)) localStorage.setItem('_shareTokensSeen', JSON.stringify([...new Set([t, ...all])].slice(0, 6))); } catch (e) {}
+  if (!(farmTargets._shareTokens || []).includes(t) || all.some(x => !(farmTargets._shareTokens || []).includes(x))) { farmTargets._shareTokens = all; try { save(); } catch (e) {} }
+  return t;
+}
 function _shareBase() { const u = (window._fbDb && window._fbDb.app && window._fbDb.app.options.databaseURL) || ''; return u ? u.replace(/\/$/, '') + '/share/' + _shareToken() : ''; }
 function _isVetFarm() { return (window.FARM_CFG || {}).role === 'vet'; }   // 獣医さんのツール（つなぐ・渡す側）
 async function _sharePut(sub, obj) {
   if (!window._fbDb) return false;
   const sig = _syncHashLite(JSON.stringify(obj)), k = 'shareSig_' + sub;
-  try { if (localStorage.getItem(k) === sig) return true; } catch (e) {}
-  await window._fbDb.ref('share/' + _shareToken() + '/' + sub).set(obj);
+  // ★ 2026/12/19：移植・受精卵の知らせ（et/）は、毎回置き直す。前は「この端末が前に置いた中身と同じなら置かない」ので、
+  //   ほかの端末（古い版）が古い中身で上書きしたあと、正しい中身を持つ端末が置き直さず、長島さんに届かないままになっていた
+  try { if (!String(sub).startsWith('et/') && localStorage.getItem(k) === sig) return true; } catch (e) {}
+  _shareToken(); for (const tk of _shareTokensAll()) await window._fbDb.ref('share/' + tk + '/' + sub).set(obj);   // ★ 12/19：覚えている番号すべてに置く
   try { localStorage.setItem(k, sig); } catch (e) {}
   return true;
 }
@@ -15141,7 +15161,8 @@ async function _shareTick() {
       S.inAt = Date.now(); S.inErr = '';
       if (d && d.kind === 'et-share' && Array.isArray(d.ship)) {
         const ss = _syncHashLite(JSON.stringify(d.ship));
-        if (farmTargets._shipSig !== ss) {
+        // ★ 12/19：前は「前に読んだ印（_shipSig）」と比べていたが、この印はほかの端末と同期されるので、印だけ新しく中身が古いままになり、読み直さないことがあった。いま持っている中身と比べる
+        if (_syncHashLite(JSON.stringify((farmTargets._shipIn || {}).list || [])) !== ss || ((farmTargets._shipIn || {}).from || '') !== (d.from || '')) {
           const got = farmTargets._shipGot || {};
           const before = new Set(((farmTargets._shipIn || {}).list || []).map(x => x.id));
           farmTargets._shipIn = { from: d.from || '', list: d.ship }; farmTargets._shipSig = ss; save();
@@ -15178,14 +15199,15 @@ async function _shareTick() {
 function _shipFarmOpts(sel) { return (otherFarms || []).filter(f => f.name).map(f => `<option value="${_stEsc(f.name)}" ${f.name === sel ? 'selected' : ''}>${_stEsc(f.name)}${f.shareKey ? '' : '（つないでいないので届きません）'}</option>`).join(''); }
 function _shipItem(inv, no) {
   const d = (inv.embryoDetails || []).find(z => z.no === no) || {};
-  return { no, cane: d.cane || '', stage: d.stage || inv.stage || '', rank: d.rank || '', cdate: d.collectedDate || inv.collectionDate || '', dam: inv.dam || '', sire: inv.sire || '', breed: inv.breed || '', kind: '凍結', lot: inv.lot || String(d.cane || '').split('-')[0] };
+  const dc = typeof _etDonorCow === 'function' ? _etDonorCow(inv.dam) : null;   // ★ 12/19：ドナーの父・母の父も送る（受け取った農家さんで、ET産仔の母の父・母の祖父に使う）
+  return { no, cane: d.cane || '', stage: d.stage || inv.stage || '', rank: d.rank || '', cdate: d.collectedDate || inv.collectionDate || '', dam: inv.dam || '', sire: inv.sire || '', breed: inv.breed || '', kind: '凍結', lot: inv.lot || String(d.cane || '').split('-')[0], ...(dc && dc.sire ? { dsire: dc.sire, dmgs: dc.maternalSire || '' } : {}) };
 }
 function _shipAdd(farm, date, via, list) {
   const f = (otherFarms || []).find(x => x.name === farm); if (!f || !list.length) return null;
   const sent = new Set((f.shipments || []).flatMap(x => (x.list || []).map(e => e.no)));
   list = list.filter(e => !sent.has(e.no)); if (!list.length) return f;   // 同じ胚を2回送らない
   f.shipments = (f.shipments || []).filter(x => x.date >= addDays(today(), -400));
-  f.shipments.push({ id: 'sh' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), date, via, list }); f._mt = Date.now();
+  f.shipments.push({ id: 'sh' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), date, via, list, sentAt: today() }); f._mt = Date.now();
   try { saveOtherFarms(); } catch (e) {}   // ★ 農家の一覧は save() では残らない（この端末に別に保存）。前はここが抜けていて、開き直すと送る分が消えていた
   return f;
 }
@@ -15194,9 +15216,12 @@ async function _shipPushNow(msg, f) {
   if (f && !f.shareKey) { appAlert(msg + '。ただし、この農家さんとはまだつないでいないので届きません（農家の登録で合いことばを作って、農家さんのツールに入れてもらってください）'); return; }
   try { await _shareTick(); } catch (e) {}
   const S = window._shareState || {};
-  if (!window._fbDb) appAlert(msg + '。いまクラウドにつながっていないので、つながったら自動で置きます');
-  else if (S.etErr) appAlert(msg + '。ただし、クラウドに置けませんでした：' + S.etErr);
-  else appAlert(msg + '。クラウドに置きました。' + ((f && f.name) || '農家さん') + 'のツールは、開いたとき（と5分ごと）に読みに来ます');
+  if (!window._fbDb) { appAlert(msg + '。いまクラウドにつながっていないので、つながったら自動で置きます'); return; }
+  if (S.etErr) { appAlert(msg + '。ただし、クラウドに置けませんでした：' + S.etErr); return; }
+  // ★ 12/19：置いたあとクラウドから読み直して、送った知らせが本当に入っているか確かめる
+  let ok = null; try { const want = ((f && f.shipments) || []).slice(-1)[0], d = await _shareGet(_shareBase() + '/et/' + f.shareKey); ok = !!(want && d && Array.isArray(d.ship) && d.ship.some(x => x.id === want.id)); } catch (e) { ok = null; }
+  if (ok === false) appAlert(msg + '。⚠ クラウドに置いたはずの知らせが、読み直すと入っていませんでした。ほかの端末で古い版のツールが開いたままになっていると、上書きされることがあります。ほかの端末も新しい版にして、もう一度送ってください');
+  else appAlert(msg + '。クラウドに置きました' + (ok ? '（読み直して確かめました）' : '') + '。' + ((f && f.name) || '農家さん') + 'のツールは、開いたとき（と5分ごと）に読みに来ます。\n置いた場所：…' + String(_shareToken()).slice(-6) + ' / ' + [f.shareKey, ...(f.altKeys || [])].filter(Boolean).join('・'));
 }
 function ertViaToggle() {
   const on = document.getElementById('ert-via-chk').checked;
@@ -15206,13 +15231,14 @@ function ertViaToggle() {
 // 前に譲渡にした胚（胚番号つき・この1年）で、まだ農家さんに送っていないもの
 function _shipPastList(farm) {
   const f = (otherFarms || []).find(x => x.name === farm) || {};
-  const sent = new Set((f.shipments || []).flatMap(x => (x.list || []).map(e => e.no)));
+  // ★ 2026/12/19：一度送った胚も出す（sent＝送った日）。届かなかったときに、もう一度送れるように
+  const sent = new Map(); (f.shipments || []).forEach(x => (x.list || []).forEach(e => sent.set(e.no, x.sentAt || '')));
   const out = [];
   (embryoInventory || []).forEach(inv => (inv.history || []).forEach(h => {
     if (h.type !== 'transfer' || h.usage || h.cowId || !h.date || h.date < addDays(today(), -365)) return;
-    (_rptEmbNos(h.memo) || []).forEach(no => { if (!sent.has(no)) out.push({ inv, h, no }); });
+    (_rptEmbNos(h.memo) || []).forEach(no => out.push({ inv, h, no, sent: sent.has(no) ? (sent.get(no) || '済') : '' }));
   }));
-  return out.sort((a, b) => String(b.h.date).localeCompare(String(a.h.date)));
+  return out.sort((a, b) => (!!a.sent - !!b.sent) || String(b.h.date).localeCompare(String(a.h.date)));
 }
 function openShipPast() {
   const farm = (document.getElementById('ert-via-farm') || {}).value || ((otherFarms || [])[0] || {}).name || '';
@@ -15222,7 +15248,7 @@ function openShipPast() {
   m.innerHTML = `<div class="modal" style="max-width:560px;"><div class="modal-title"><span>📦 前に譲渡した胚を農家さんに送る</span><button class="modal-close" onclick="closeModal('modal-shippast')">✕</button></div>
     <div class="form-group"><label>届け先の農家</label><select id="sp-farm" onchange="document.getElementById('ert-via-farm') && (document.getElementById('ert-via-farm').value=this.value);openShipPast()">${_shipFarmOpts(farm)}</select></div>
     <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">この1年に譲渡にした胚で、まだ送っていないもの。送る胚にチェック（譲渡の日・相手先はそのまま送ります）</div>
-    <div style="max-height:46vh;max-height:46dvh;overflow-y:auto;border:1px solid var(--border);border-radius:8px;">${L.map((x, i) => `<label style="display:flex;gap:8px;align-items:center;padding:7px 10px;border-top:${i ? '1px solid var(--border)' : 'none'};font-size:12.5px;"><input type="checkbox" class="sp-chk" data-i="${i}" style="width:18px;height:18px;"><span style="min-width:44px;color:var(--muted);">${esc(fmtDateShort(x.h.date))}</span><span style="font-family:'JetBrains Mono',monospace;">${esc(x.no)}</span><span style="color:var(--muted);font-size:11.5px;flex:1;">${esc(x.inv.dam || '')}×${esc(x.inv.sire || '')}　${esc(_rptEmbMemo(x.h.memo, _rptEmbNos(x.h.memo)) || '')}</span></label>`).join('') || '<div style="padding:12px;color:var(--muted);font-size:12px;">送っていない譲渡の記録はありません</div>'}</div>
+    <div style="max-height:46vh;max-height:46dvh;overflow-y:auto;border:1px solid var(--border);border-radius:8px;">${L.map((x, i) => `${x.sent && (!i || !L[i - 1].sent) ? `<div style="padding:8px 10px;font-size:12px;font-weight:700;color:#f59e0b;background:var(--bg3);border-top:1px solid var(--border);">すでに送ったもの（届いていなければ、チェックしてもう一度送れます。前の知らせは消して、新しく送り直します）</div>` : ''}<label style="display:flex;gap:8px;align-items:center;padding:7px 10px;border-top:${i ? '1px solid var(--border)' : 'none'};font-size:12.5px;"><input type="checkbox" class="sp-chk" data-i="${i}" style="width:18px;height:18px;"><span style="min-width:44px;color:var(--muted);">${esc(fmtDateShort(x.h.date))}</span><span style="font-family:'JetBrains Mono',monospace;">${esc(x.no)}</span><span style="color:var(--muted);font-size:11.5px;flex:1;">${esc(x.inv.dam || '')}×${esc(x.inv.sire || '')}　${esc(_rptEmbMemo(x.h.memo, _rptEmbNos(x.h.memo)) || '')}</span>${x.sent ? `<span style="font-size:11px;font-weight:700;color:#f59e0b;white-space:nowrap;">${x.sent === '済' ? '送り済' : '送った ' + esc(fmtDateShort(x.sent))}</span>` : ''}</label>`).join('') || '<div style="padding:12px;color:var(--muted);font-size:12px;">送っていない譲渡の記録はありません</div>'}</div>
     <button class="btn btn-primary" style="width:100%;margin-top:12px;" onclick="saveShipPast()">チェックした胚を送る</button></div>`;
   m._list = L; openModal('modal-shippast');
 }
@@ -15230,6 +15256,9 @@ function saveShipPast() {
   const m = document.getElementById('modal-shippast'), farm = document.getElementById('sp-farm').value, L = m._list || [];
   const pick = [...m.querySelectorAll('.sp-chk:checked')].map(c => L[+c.dataset.i]).filter(Boolean);
   if (!pick.length) { appAlert('送る胚にチェックを入れてください'); return; }
+  // ★ 12/19：もう一度送る胚は、前の知らせから外す（長島さんの方に同じ胚の知らせが2つ出ないように）。空になった知らせは消す
+  { const again = new Set(pick.filter(x => x.sent).map(x => x.no)), F = (otherFarms || []).find(x => x.name === farm);
+    if (again.size && F && F.shipments) { F.shipments = F.shipments.map(sh => Object.assign({}, sh, { list: (sh.list || []).filter(e => !again.has(e.no)) })).filter(sh => sh.list.length); F._mt = Date.now(); } }
   const groups = {};   // 譲渡の日・相手先ごとに1回分
   pick.forEach(x => { const via = (_rptEmbMemo(x.h.memo, _rptEmbNos(x.h.memo)) || '').replace(/^譲渡先[:：]\s*/, '').replace(/（→.*?）/, '').replace(/\s*[へ\/／].*$/, '').trim(); const k = x.h.date + '|' + via; (groups[k] = groups[k] || { date: x.h.date, via, list: [] }).list.push(_shipItem(x.inv, x.no)); });
   let f = null; Object.values(groups).forEach(g => { f = _shipAdd(farm, g.date, g.via, g.list) || f; });
@@ -15237,7 +15266,12 @@ function saveShipPast() {
   _shipPushNow(`${pick.length}本を${farm}に送りました`, f);
 }
 // ===== ★ 2026/11/29：届く予定の受精卵（獣医さんが農協などに渡したもの）。届いた日に押すと、受精卵の在庫に「譲受」で入る =====
-function _shipPending() { const S = farmTargets._shipIn || {}, got = farmTargets._shipGot || {}; return (S.list || []).filter(x => !got[x.id] && (x.list || []).length); }
+function _shipPending() {
+  const S = farmTargets._shipIn || {}, got = farmTargets._shipGot || {};
+  // ★ 12/19：送り直しで同じ胚がもう一度来ても、すでに受精卵の在庫に入っている胚は出さない（二重に入れない）
+  const have = new Set(); (embryoInventory || []).forEach(v => (v.embryoDetails || []).forEach(z => z && z.no && have.add(z.no)));
+  return (S.list || []).filter(x => !got[x.id]).map(x => Object.assign({}, x, { list: (x.list || []).filter(e => !have.has(e.no)) })).filter(x => x.list.length);
+}
 function renderEmbShipIn() {
   // ★ 2026/12/19：前は「受精卵在庫」と、新しい画面の「今日のタスク」にしか出なかった。ホームと、前の画面の「今日」にも出す
   const E = ['emb-ship-in', 'nui-shipin', 'nui-home-shipin', 'today-shipin'].map(id => document.getElementById(id)).filter(Boolean); if (!E.length) return;
@@ -15265,7 +15299,7 @@ async function _shipGot(id, btn) {
     let inv = embryoInventory.find(v => v.lot === lot && v.type !== 'fresh');
     if (!inv) { inv = { id: Math.random().toString(36).slice(2, 13), lot, type: 'frozen', breed: _annBreed(e0.breed) !== '不明' ? _annBreed(e0.breed) : (e0.breed || ''), dam: e0.dam || '', sire: e0.sire || '', stage: e0.stage || '', collectionDate: e0.cdate || '', stock: 0, alertThreshold: 0, noAlert: true, history: [], embryoDetails: [] }; embryoInventory.push(inv); }
     inv.embryoDetails = inv.embryoDetails || []; inv.history = inv.history || [];
-    L.forEach(e => { if (!inv.embryoDetails.some(z => z.no === e.no)) inv.embryoDetails.push({ cane: e.cane || '', no: e.no, rank: e.rank || '', stage: e.stage || '', collectedDate: e.cdate || '', frozen: e.kind !== '新鮮', fresh: e.kind === '新鮮', comment: '' }); });
+    L.forEach(e => { if (!inv.embryoDetails.some(z => z.no === e.no)) inv.embryoDetails.push({ ...(e.dsire ? { dsire: e.dsire, dmgs: e.dmgs || '' } : {}), cane: e.cane || '', no: e.no, rank: e.rank || '', stage: e.stage || '', collectedDate: e.cdate || '', frozen: e.kind !== '新鮮', fresh: e.kind === '新鮮', comment: '' }); });
     inv.history.push({ date: d, type: 'restock', count: L.length, memo: `譲受 ${from}${x.via ? '（' + x.via + '経由）' : ''} 胚番号:${L.map(e => e.no).join('・')}` });
     inv.stock = (inv.stock || 0) + L.length;
   });
@@ -15295,7 +15329,7 @@ function openVetLink() {
     <div style="font-size:11px;margin:4px 0 12px;color:${S.herdErr ? 'var(--danger)' : 'var(--muted)'};">${S.herdErr ? '⚠ 牛の一覧を置けません：' + _stEsc(S.herdErr) + '（クラウドの設定を確かめてください）' : S.herdAt ? '✓ 牛の一覧を置きました（' + f(S.herdAt) + '）' : '牛の一覧は、開いて少しすると置かれます'}</div>
     <div style="font-size:13px;font-weight:700;margin-bottom:4px;">② 獣医さんからもらったコード</div>
     <input id="vetlink-in" value="${_stEsc(farmTargets._vetShareUrl || '')}" placeholder="ここに貼り付け" style="width:100%;font-size:11px;font-family:monospace;">
-    <div style="font-size:11px;margin:4px 0 12px;color:${S.inErr ? 'var(--danger)' : 'var(--muted)'};">${farmTargets._vetShareUrl ? (S.inErr ? '⚠ ' + _stEsc(S.inErr) : S.inAt ? '✓ 獣医さんの記録を見ました（' + f(S.inAt) + '）' : '') : ''}${S.inLast && S.inLast.miss && S.inLast.miss.length ? '<br><span style="color:var(--warn);">⚠ この牛が見つからず、入れられなかった移植：' + S.inLast.miss.map(_stEsc).join('、') + '（個体識別番号を確かめてください）</span>' : ''}</div>
+    <div style="font-size:11px;margin:4px 0 12px;color:${S.inErr ? 'var(--danger)' : 'var(--muted)'};">${farmTargets._vetShareUrl ? (S.inErr ? '⚠ ' + _stEsc(S.inErr) : S.inAt ? '✓ 獣医さんの記録を見ました（' + f(S.inAt) + '）' : '') : ''}${S.inLast && S.inLast.miss && S.inLast.miss.length ? '<br><span style="color:var(--warn);">⚠ この牛が見つからず、入れられなかった移植：' + S.inLast.miss.map(_stEsc).join('、') + '（個体識別番号を確かめてください）</span>' : ''}${(() => { const u = String(farmTargets._vetShareUrl || ''), m = u.match(/share\/([^\/]+)\/et\/([^\/.?]+)/); if (!m) return ''; const I = farmTargets._shipIn || {}, P = _shipPending(); return `<br><span style="color:var(--muted);">読んでいる場所：…${_stEsc(m[1].slice(-6))} / ${_stEsc(m[2])}</span><br><span style="color:var(--muted);">受精卵の知らせ：${(I.list || []).length}件（届く予定 ${P.reduce((a, x) => a + x.list.length, 0)}本）</span>`; })()}</div>
     <button class="btn btn-primary" style="width:100%;" onclick="farmTargets._vetShareUrl=document.getElementById('vetlink-in').value.trim();delete farmTargets._vetShareSig;try{localStorage.removeItem('_vetShareSigLocal')}catch(e){};save();_shareTick().then(()=>openVetLink())">保存して、すぐ見に行く</button>
     <details style="margin-top:12px;font-size:11px;color:var(--muted);"><summary>はじめに1回だけ：クラウドの設定</summary><div style="margin-top:6px;line-height:1.7;">Firebase の「Realtime Database → ルール」で、"rules" の中に次の1行を書き足して「公開」を押してください。<br><code style="display:block;background:var(--bg3);padding:6px;border-radius:6px;margin-top:4px;word-break:break-all;">${_stEsc(_SHARE_RULE)}</code></div></details>
   </div>`;
@@ -22236,7 +22270,8 @@ function addInsemBookRecord(cowId, date, memo, type, isDonorAI, count, operatorA
     // ET記録：insemBookRecordsのみチェック（同日同牛同胚番号の重複防止）
     const embryoNoMatch = memo.match(/胚番号:([^\s]+)/);
     const embryoNo = embryoNoMatch ? embryoNoMatch[1] : '';
-    if (insemBookRecords.some(r => r.t === cowId && r.d === date && (embryoNo ? r.m?.includes(embryoNo) : false))) return;
+    // ★ 版0354：メモだけでなく番号の欄でも見る（メモが古い番号のままの行があると、同じ移植の行をもう1本足していた）
+    if (insemBookRecords.some((r, i) => r.t === cowId && r.d === date && !(insemBookEdits['dynamic_' + i] || {})._deleted && (embryoNo ? _ibRowHasNo(r, embryoNo, i) : false))) return;
   }
   const cow = cows.find(c => c.id === cowId);
   const cowName = cow ? (cow.nationalId ? cow.nationalId.toString().replace(/(\d{5})(\d{5})(\d)$/, '$1- $2-$3') + '[' + (cow.name||'') + ']' : (cow.name||'')) : '';
@@ -22647,7 +22682,7 @@ function jumpInsemMonth(ym){
   setTimeout(()=>{ el.style.boxShadow=old||''; }, 2000);
 }
 function renderInsemBook() {
-  try { if (!window._lotFixRun) { window._lotFixRun = true; fixLotEmbryoCollision(); if (dedupeEtBookRows()) save(); } } catch (e) {}   // ★ 12/14：授精簿を開いたときも1回だけ確かめる
+  try { if (!window._lotFixRun) { window._lotFixRun = true; fixLotEmbryoCollision(); } if (dedupeEtBookRows()) save(); } catch (e) { console.error('dedupeEtBook', e); }   // ★ 版0354：同期で重なった行が入ってきても、授精簿を開くたびに1つにする   // ★ 12/14：授精簿を開いたときも1回だけ確かめる
   // 年度オプションを動的生成（現在年度+1〜R5まで）
   const yearSel = document.getElementById('insembook-year');
   if (yearSel) {
@@ -26298,8 +26333,8 @@ function saveCollection() {
         const oldRecip = cows.find(c => c.id === oldRecipId);
         if (!oldRecip) return;
         oldRecip.events = (oldRecip.events||[]).filter(ev => {
-          if (ev.type !== 'et_done') return true;
-          return !ev.memo?.includes(embryoNo);
+          if (ev.type !== 'et_done' || ev.date !== oldDate) return true;   // ★ 版0354：この採卵の日の移植だけ・番号はぴったり同じものだけ
+          return !_memoHasNo(ev.memo, embryoNo);
         });
         // 旧受卵牛のET記録がなくなったらステータスをopenに
         const remainingET = (oldRecip.events||[]).filter(ev =>
@@ -26311,7 +26346,7 @@ function saveCollection() {
           tasks = tasks.filter(t=>!(t.cowId===oldRecipId&&!t.done&&t.action.includes('妊娠鑑定')));
         }
         // 授精簿からも削除
-        ibRemoveWhere(r => !!r.m?.includes(embryoNo) && r.t === oldRecipId);
+        ibRemoveWhere((r, i) => r.t === oldRecipId && r.d === oldDate && _ibRowHasNo(r, embryoNo, i));   // ★ 版0354：-1 で -10 の行まで消さない・番号の欄でも見る
       });
 
       // 削除された胚番号に紐づくET記録・授精簿・妊鑑タスクのみ削除
@@ -26326,7 +26361,7 @@ function saveCollection() {
           // この採卵記録の削除された胚番号に紐づくETのみ削除
           recip.events = (recip.events||[]).filter(ev => {
             if (ev.type !== 'et_done' || ev.date !== oldDate) return true;
-            return !removedNos.some(no => ev.memo?.includes(no));
+            return !removedNos.some(no => _memoHasNo(ev.memo, no));
           });
           // 妊鑑タスクは、その受卵牛の全ET記録がなくなった場合のみ削除
           const remainingET = (recip.events||[]).filter(ev =>
@@ -26339,7 +26374,7 @@ function saveCollection() {
           }
         });
         // 授精簿も削除された胚番号に紐づくものだけ削除
-        ibRemoveWhere(r => r.d === oldDate && removedNos.some(no => r.m?.includes(no)));
+        ibRemoveWhere((r, i) => r.d === oldDate && removedNos.some(no => _ibRowHasNo(r, no, i)));
       }
 
       // 新鮮胚在庫（type:fresh）は旧ロットの同ドナー分を削除→再作成
@@ -26681,7 +26716,7 @@ function _processFreshEtNow(rec, fe, embryoNo, date, embryoTypeLabel, embryoNo2,
   // 同じ牛に3つ以上植えたときも「2卵目」で止まらないよう、その日すでに入っているETの数から何卵目かを付け直す
   if (isDitto) {
     const _r = cows.find(c => c.id === fe.recipientId);
-    const _n = ((_r && _r.events) || []).filter(ev => ev.type === 'et_done' && ev.date === date && !String(ev.memo || '').includes(embryoNo)).length;
+    const _n = ((_r && _r.events) || []).filter(ev => ev.type === 'et_done' && ev.date === date && !_memoHasNo(ev.memo, embryoNo)).length;
     if (_n >= 1) label = label.replace(/（\d+卵目）/, `（${_n + 1}卵目）`);
   }
   const donorName = rec.isExternal
@@ -26700,7 +26735,7 @@ function _processFreshEtNow(rec, fe, embryoNo, date, embryoTypeLabel, embryoNo2,
   // 同じ受卵牛・同じ胚番号・同じ日のET記録がある場合のみスキップ
   // （受卵牛が変わった場合は旧受卵牛からは削除済みなので新受卡牛に追加する）
   const alreadyRecorded = (recip.events||[]).some(ev =>
-    ev.type === 'et_done' && ev.date === date && ev.memo?.includes(embryoNo)
+    ev.type === 'et_done' && ev.date === date && _memoHasNo(ev.memo, embryoNo)   // ★ 版0354：-1 が -10 の記録に当たらないように
   );
 
   // 在庫に新鮮胚として一時入庫→即使用（重複防止）
@@ -26738,8 +26773,8 @@ function _processFreshEtNow(rec, fe, embryoNo, date, embryoTypeLabel, embryoNo2,
     recip.events.push({ type:'et_done', date, memo });
     if (!_laterEv) recip.status = 'program';
     // 授精簿に追加（必ず実行）
-    const alreadyInBook = insemBookRecords.some(r =>
-      r.t === fe.recipientId && r.d === date && r.m?.includes(embryoNo)
+    const alreadyInBook = insemBookRecords.some((r, i) =>
+      r.t === fe.recipientId && r.d === date && _ibRowHasNo(r, embryoNo, i)
     );
     if (!alreadyInBook) addInsemBookRecord(fe.recipientId, date, memo, 'et');
     // 妊鑑タスク（2卵目の場合は既存タスクがあればスキップ）
@@ -30611,29 +30646,63 @@ function _fatStableId(r, salt) {
 function dedupeEtBookRows() {
   const isEt = r => r && (r.insemType === 'et' || isEmbryoNo(r.s));
   const ed = i => (insemBookEdits || {})['dynamic_' + i] || {};
-  const score = (r, i) => { const e = ed(i); let n = 0; ['pregResult', 'n', 'op', 'm', 'q'].forEach(k => { if ((e[k] != null && e[k] !== '') || (r[k] != null && r[k] !== '')) n++; }); return n + (r._restored ? 0 : 0.5); };
+  const lc = x => String(x || '').trim().toLowerCase();
+  const rows = (insemBookRecords || []).map((r0, i) => ({ i, r: Object.assign({}, r0, ed(i)) })).filter(x => isEt(x.r) && x.r.t && x.r.d && x.r.s && !x.r._deleted);
+  const memoNo = r => (String(r.m || '').match(/胚番号[:：]\s*([0-9A-Za-z\-]+)/) || [])[1] || '';
+  const z = x => String(x).replace(/B\d+-/, 'B-');
+  // その牛・その日の移植の記録（牛の記録）に書いてある胚番号
+  const evNos = {};
+  (cows || []).forEach(c => (c.events || []).forEach(e => { if (!e || e.type !== 'et_done') return; const k = lc(c.id) + '|' + e.date; (evNos[k] = evNos[k] || new Set());
+    String(e.memo || '').replace(/胚番号[:：]\s*([^\s／\/]+)/g, (m0, v) => { v.split('・').forEach(n => n && evNos[k].add(n.trim())); return m0; }); }));
+  const sOf = {}; rows.forEach(({ r }) => { const k = lc(r.t) + '|' + r.d; (sOf[k] = sOf[k] || new Set()).add(String(r.s).trim()); });
+  /* ★ 版0354：メモの胚番号が番号の欄とちがう行の扱い。
+     ・メモの番号が、その牛のその日の移植の記録にあって、ほかの行の番号の欄にもないときだけ「本当は別の胚の行かもしれない」として触らない
+     ・それ以外（採卵記録で胚の順番を付け直したときにメモだけ古い番号が残ったものなど。例 12/13 b33 番号 26L13B2-4・メモ 26L13B2-1）は、メモが古いだけなので番号の欄で同じ行かを決める */
+  const stale = r => { const m = memoNo(r), s0 = String(r.s).trim(); if (!m || m === s0 || z(m) === z(s0)) return false; const k = lc(r.t) + '|' + r.d;
+    const ev = evNos[k]; if ((sOf[k] || new Set()).has(m)) return true; if (ev && ev.size && !ev.has(m)) return true; return null; };   // true＝古いだけ／null＝別の胚かもしれない
   const groups = {};
-  // メモに別の胚番号が書いてある行は、本当は別の胚の移植かもしれないので触らない（例：b79 7/2 番号の欄が NB26F-000021 でメモが「胚番号:NB26F-000020」の2卵移植）。
-  // 採卵ロットの付け直し（B1→B2）だけのちがいは同じ胚とみなす
-  const memoOk = r => { const m = String(r.m || '').match(/胚番号[:：]\s*([0-9A-Za-z\-]+)/); if (!m || m[1] === String(r.s).trim()) return true; const z = x => String(x).replace(/B\d+-/, 'B-'); return z(m[1]) === z(String(r.s).trim()); };
-  (insemBookRecords || []).forEach((r, i) => { if (!isEt(r) || !r.t || !r.d || !r.s || ed(i)._deleted || !memoOk(r)) return; const k = String(r.t).toLowerCase() + '|' + r.d + '|' + String(r.s).trim(); (groups[k] = groups[k] || []).push(i); });
+  rows.forEach(({ i, r }) => { if (stale(r) === null) return; const k = lc(r.t) + '|' + String(r.d).trim() + '|' + String(r.s).trim(); (groups[k] = groups[k] || []).push(i); });
+  const eff = i => Object.assign({}, insemBookRecords[i], ed(i));
+  const score = i => { const e = ed(i), r = eff(i); let n = 0; ['pregResult', 'n', 'op', 'm', 'q'].forEach(k => { if ((e[k] != null && e[k] !== '') || (r[k] != null && r[k] !== '')) n++; }); return n - (stale(r) ? 1.5 : 0); };
   const drop = new Set(), sameId = new Set();
   Object.values(groups).forEach(L => {
     if (L.length < 2) return;
-    const keep = L.slice().sort((a, b) => score(insemBookRecords[b], b) - score(insemBookRecords[a], a) || a - b)[0], K = insemBookRecords[keep];
+    const keep = L.slice().sort((a, b) => score(b) - score(a) || a - b)[0], K = insemBookRecords[keep];
     L.forEach(i => { if (i === keep) return; const r = insemBookRecords[i];
-      ['pregResult', 'n', 'op', 'm', 'q', 'c'].forEach(k => { if ((K[k] == null || K[k] === '') && r[k] != null && r[k] !== '') K[k] = r[k]; });
+      ['pregResult', 'n', 'op', 'q', 'c'].forEach(k => { if ((K[k] == null || K[k] === '') && r[k] != null && r[k] !== '') K[k] = r[k]; });
+      if ((K.m == null || K.m === '') && r.m && !stale(eff(i))) K.m = r.m;
       const e = ed(i); if (Object.keys(e).length) { insemBookEdits['dynamic_' + keep] = Object.assign({}, e, ed(keep)); }
       if (r.id != null && r.id === K.id) sameId.add(i); drop.add(i); });
     K._mt = Date.now();
   });
-  if (!drop.size) return 0;
+  // 残る行で、メモの胚番号が古いだけのものは番号の欄に合わせる（例「胚番号:26L13B2-5」→「胚番号:26L13B2-1」）
+  let memoFix = 0;
+  //   書きかえるのは、同じ採卵・同じ番号の付け方（末尾の -数字 だけちがう）で、番号の欄の胚がその牛のその日の移植の記録にあるときだけ（「25CMIVF168」のような元の呼び名は残す）
+  const pre = x => String(x).replace(/-\d+$/, '');
+  rows.forEach(({ i, r }) => { if (drop.has(i) || stale(r) !== true) return; const m = memoNo(r), s0 = String(r.s).trim(), re = /(胚番号[:：]\s*)[0-9A-Za-z\-]+/;
+    const ev = evNos[lc(r.t) + '|' + r.d]; if (pre(m) !== pre(s0) || !(ev && ev.has(s0))) return;
+    const e = ed(i); if (e.m != null && String(e.m).match(re)) { e.m = String(e.m).replace(re, '$1' + s0); }
+    if (String(insemBookRecords[i].m || '').match(re)) { insemBookRecords[i].m = String(insemBookRecords[i].m).replace(re, '$1' + s0); insemBookRecords[i]._mt = Date.now(); }
+    memoFix++; });
+  if (!drop.size) { if (memoFix) console.log('授精簿のメモに残っていた古い胚番号を直しました', memoFix); return memoFix; }
   const goneSame = [];
   const n = ibRemoveWhere((r, i) => { if (drop.has(i)) { if (sameId.has(i)) goneSame.push(r); return true; } return false; });
   // 残した行と同じ id の行を消したときは、「消した」の記録を取り消す（残した行まで同期で消されないように）
   if (goneSame.length) { try { const T = _ibTombLoad(); goneSame.forEach(r => delete T[_ibRowKey(r)]); _store.setItem('insemBookDelLog', JSON.stringify(T)); } catch (e) {} }
-  console.log('授精簿の重なった移植の行を1つにしました', n);
-  return n;
+  console.log('授精簿の重なった移植の行を1つにしました', n, 'メモを直した行', memoFix);
+  return n + memoFix;
+}
+// ★ 版0354：授精簿の行が、ある胚番号・精液の行かどうか。番号の欄（s・n）と、メモの「胚番号:」を、ほかの番号の一部でないか（-1 と -10）まで見てくらべる
+function _memoHasNo(memo, no) {
+  const m = String(memo || ''); if (!no) return false; let k = m.indexOf(no);
+  while (k >= 0) { if (!/[0-9A-Za-z]/.test(m.charAt(k + no.length)) && !/[0-9A-Za-z\-]/.test(m.charAt(k - 1) || '')) return true; k = m.indexOf(no, k + 1); }
+  return false;
+}
+function _ibRowHasNo(r, no, i) {
+  if (!r || !no) return false;
+  const e = (i != null && insemBookEdits) ? (insemBookEdits['dynamic_' + i] || {}) : {}; const x = Object.assign({}, r, e);
+  if (String(x.s || '').trim() === no || String(x.n || '').trim() === no) return true;
+  return _memoHasNo(x.m, no);
 }
 function fixLotEmbryoCollision() {
   if (!Array.isArray(collectionRecordsNew)) return 0;
@@ -30884,17 +30953,12 @@ function saveCalvingRecord() {
   // ・ET産仔なら、生んだのは受け牛でも遺伝上の母はドナー牛なので、ドナー牛の系統を使う
   let maternalSire = cow?.sire || '';
   let maternalGrandSire = cow?.maternalSire || '';
-  if (insemType === 'et' && donor) {
-    // ドナー牛を在籍牛から名前で探して、その牛自身の父・母の父を系統として使う
-    const donorCow = cows.find(c => cowDisplayName(c.id) === donor);
-    if (donorCow) {
-      maternalSire = donorCow.sire || '';
-      maternalGrandSire = donorCow.maternalSire || '';
-    } else {
-      // ドナー牛が在籍牛に見つからない場合、受け牛の系統を誤って使わないよう空にする
-      maternalSire = '';
-      maternalGrandSire = '';
-    }
+  if (insemType === 'et') {
+    // ★ 12/19：ドナーの名前が入っていないETでも、受卵牛の系統は入れない（前はドナーが空だと受卵牛の父・母の父が入っていた：長島さん えりこ）
+    // ドナー牛を在籍牛から名前で探して、その牛自身の父・母の父を系統として使う。いなければ、獣医さんから届いた胚の情報（ドナーの父・母の父）を使う
+    const donorCow = donor ? (_etDonorCow(donor) || cows.find(c => cowDisplayName(c.id) === donor)) : null;
+    const lin = donorCow ? { s: donorCow.sire || '', m: donorCow.maternalSire || '' } : _etDonorLine(donor, embryoNoFromSire || '');
+    maternalSire = lin.s; maternalGrandSire = lin.m;
   }
 
   // 大きさ（大/中/小）
@@ -32245,7 +32309,23 @@ function renderCalves() {
 // 子牛の体格は、生時（calf.weight）に加えて 育成舎①・育成舎②・出荷 の節目で5段階で入れる（体重は量らない代わり）
 const DEFAULT_BARNS = ['繁殖舎', '産室', '育成舎①', '育成舎②', '肥育舎'];
 const SCORE_STAGES = ['育成舎①', '育成舎②', '出荷'];
-function getBarns() { const b = (typeof farmTargets !== 'undefined' && farmTargets && farmTargets._barns) || null; const cb = window.FARM_CFG && window.FARM_CFG.barns; return Array.isArray(b) && b.length ? b : Array.isArray(cb) && cb.length ? cb : DEFAULT_BARNS; }
+function _getBarnsBase() { const b = (typeof farmTargets !== 'undefined' && farmTargets && farmTargets._barns) || null; const cb = window.FARM_CFG && window.FARM_CFG.barns; return Array.isArray(b) && b.length ? b : Array.isArray(cb) && cb.length ? cb : DEFAULT_BARNS; }
+/* ★ 版0355：牛舎の一覧に入っていないのに、牛・子牛の移動の記録にある牛舎（例「繁殖舎①」「産室（中）」）も一覧のうしろに足す。
+   前は牛群リストにだけ出て、「牛舎を編集」・はじめの設定・移動先の選択には出てこなかった（名前を変えたり、そこへ移したりできなかった）。
+   保存すると、その牛舎も牧場の牛舎の一覧に入る */
+let _barnsCache = null;
+function getBarns() {
+  if (_barnsCache) return _barnsCache;
+  const base = _getBarnsBase(), seen = new Set(base), extra = [];
+  const add = b => { b = String(b || '').trim(); if (b && b !== '出荷' && !seen.has(b)) { seen.add(b); extra.push(b); } };
+  try {
+    (typeof cows !== 'undefined' ? cows : []).forEach(c => { const m = cowMoves(c); if (m.length) add(m[m.length - 1].to); });
+    (typeof calves !== 'undefined' ? calves : []).forEach(c => { if (!c || c.status === 'dead' || c.deathDate || c.shipDate) return; const m = calfMoves(c); if (m.length) add(m[m.length - 1].to); });
+  } catch (e) {}
+  _barnsCache = extra.length ? base.concat(extra) : base;
+  setTimeout(() => { _barnsCache = null; }, 0);   // 1回の画面づくりの間だけ使い回す（記録が変われば次から作り直す）
+  return _barnsCache;
+}
 // ★ 2026/12/01：産室がいくつもある牧場（分娩室①・分娩室② など）。名前に「産室」「分娩室」「分娩房」が入る牛舎を産室とみなす
 function _maternityBarns() { const B = getBarns(), C = (window.FARM_CFG || {}).matBarns; if (Array.isArray(C) && C.length) { const L = C.filter(b => B.includes(b)); if (L.length) return L; }
   const L = B.filter(b => /産室|分娩室|分娩房/.test(b)); return L.length ? L : ['産室']; }   // 設定で選んだ産室 → なければ名前で
@@ -33210,8 +33290,17 @@ function onCalfDamInput(val) {
 /* ★ 2026/12/19：ETの子の「母の父」「母の祖父」は、遺伝上の母＝ドナーの系統。ドナーが牛の一覧に1頭だけいれば、その牛の父・母の父を使う
    （子牛の画面で母（受卵牛）を選んだときに受卵牛の系統が自動で入り、そのまま保存されていた：26-c2・c3・c4） */
 function _etDonorCow(donor) { const d = String(donor || '').trim(); if (!d) return null; let L = cows.filter(k => k.name === d); if (!L.length) L = cows.filter(k => k.id === d || cowDisplayName(k.id) === d); return L.length === 1 ? L[0] : null; }
+/* ★ 12/19：ドナーが自分の牛にいないとき（長島さんなど）、獣医さんから届いた胚の情報に入っているドナーの父・母の父（dsire・dmgs）を探す */
+function _etDonorLine(donor, embryoNo) {
+  let hit = null; const no = String(embryoNo || '').trim(), dn = String(donor || '').trim();
+  (embryoInventory || []).some(v => (v.embryoDetails || []).some(z => { if (!z || !z.dsire) return false; if ((no && z.no === no) || (!no && dn && (v.dam === dn || z.dam === dn))) { hit = z; return true; } return false; }));
+  if (!hit) { const S = (farmTargets._shipIn || {}).list || []; S.some(x => (x.list || []).some(e => { if (!e || !e.dsire) return false; if ((no && e.no === no) || (!no && dn && e.dam === dn)) { hit = e; return true; } return false; })); }
+  return hit ? { s: hit.dsire || '', m: hit.dmgs || '' } : { s: '', m: '' };
+}
 function fixEtCalfMaternal() {
-  let n = 0; (calves || []).forEach(c => { if (!c || c.insemType !== 'et' || !c.donor) return; const dc = _etDonorCow(c.donor); if (!dc || !dc.sire) return;
+  let n = 0; (calves || []).forEach(c => { if (!c || c.insemType !== 'et' || !c.donor) return; let dc = _etDonorCow(c.donor);
+    if (!dc) { const l = _etDonorLine(c.donor, c.embryoNo); if (l.s) dc = { sire: l.s, maternalSire: l.m }; }   // ★ 12/19：ドナーが自分の牛にいないときは、届いた胚の情報から
+    if (!dc || !dc.sire) return;
     let ch = false; if (c.maternalSire !== dc.sire) { c.maternalSire = dc.sire; ch = true; } if (dc.maternalSire && c.maternalGrandSire !== dc.maternalSire) { c.maternalGrandSire = dc.maternalSire; ch = true; }
     if (ch) { c._mt = Date.now(); n++; } });
   return n;
@@ -40679,7 +40768,7 @@ function _syncAfterLocalChange() {
 }
 // ★ 2026/11/15：古い版の画面を開いたままの端末があると、その端末が古い記録で上書き・削除してしまうことがある。
 //   クラウドに「いちばん新しい版の番号」を置き、それより古い版の画面は自動で開き直す（10分に1回まで）
-const APP_BUILD = '2026120346';
+const APP_BUILD = '2026120355';
 window.APP_BUILD = APP_BUILD;   // 同期のようすの画面などで使う
 window._syncBaseOf = k => _syncBase[k];
 function _checkAppBuild(remote, dbRef) {
@@ -44357,7 +44446,7 @@ html.nui #page-home #barn-board{margin-bottom:0 !important;}
         <div onclick="openFarmSetup(true)"><span>⚙ 牧場の設定（はじめの設定）</span><span style="color:#64748b;">›</span></div>
         <div onclick="openModal('modal-settings')"><span>⚙ 設定・データ管理</span><span style="color:#64748b;">›</span></div>
         <div onclick="exportExcelAll()"><span>📊 全部のデータをExcelで持ち帰る</span><span style="color:#64748b;">›</span></div>
-        ${(window.FARM_CFG || {}).role !== 'vet' ? `<div onclick="openVetLink()"><span>🔗 獣医さんのツールとつなぐ</span><span style="color:#64748b;">›</span></div>` : ''}
+        ${(window.FARM_CFG || {}).role !== 'vet' ? `<div onclick="openVetLink()"><span>🔗 獣医さんのツールとつなぐ</span><span style="color:#64748b;">›</span></div>` : `<div onclick="openOtherFarmManage()"><span>🏠 農家の登録（農家さんとつなぐコード）</span><span style="color:#64748b;">›</span></div>`}
       </div>
       <details style="margin-top:16px;" ${(() => { try { return localStorage.getItem('nuiFixOpen') === '1' ? 'open' : ''; } catch (e) { return ''; } })()} ontoggle="try{localStorage.setItem('nuiFixOpen',this.open?'1':'0')}catch(e){}">
         <summary style="cursor:pointer;font-size:12px;font-weight:700;color:#64748b;letter-spacing:2px;margin:0 2px 6px;">🔧 困ったとき（データの修復）▼</summary>
@@ -44673,7 +44762,7 @@ html.nui #page-home #barn-board{margin-bottom:0 !important;}
     // 授精した日に出す形に変えたときは、変えた日から後の授精だけを「まだ」に出す（前の分は出してあるはず）
     const cur = (window.FARM_CFG || {}).aiCertWhen || 'birth';
     if (s.aiCertWhen === 'insem' && cur !== 'insem' && !prev.aiCertFrom) s.aiCertFrom = today();
-    try { if (Array.isArray(W.barns) && typeof farmTargets !== 'undefined') farmTargets._barns = W.barns.slice(); } catch (e) {}
+    try { if (Array.isArray(W.barns) && typeof farmTargets !== 'undefined') { farmTargets._barns = W.barns.slice(); _barnsCache = null; } } catch (e) {}
     _store.setItem('farmSettings', JSON.stringify(s));
     try { save(); } catch (e) {}
     try { if (typeof _syncAfterLocalChange === 'function') _syncAfterLocalChange(); } catch (e) {}
