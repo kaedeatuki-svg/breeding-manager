@@ -3677,12 +3677,16 @@ const _store = (() => {
         if (o && n && typeof o === 'object' && typeof n === 'object' && JSON.stringify(o) !== JSON.stringify(n)) SUBF.forEach(f => {
           if (!Array.isArray(o[f])) return; const ns = subH(n, f), os = subH(o, f);
           os.forEach(h => { if (!ns.has(h)) { T[k + '|' + key + '|' + f + '|' + h] = now; ch = true; } });
-          ns.forEach(h => { const tk = k + '|' + key + '|' + f + '|' + h; if (!os.has(h) && T[tk]) { delete T[tk]; ch = true; } });
+          if (k === 'cows' && f === 'events') {   // ★ 版0486：授精・移植の記録を自分で消したら、牛と日付でも印を付ける（授精簿から足し直さないため）
+            const has = (x, d) => (x.events || []).some(e => e && ['ai_done', 'et_done'].includes(e.type) && e.date === d);
+            (o.events || []).forEach(e => { if (e && ['ai_done', 'et_done'].includes(e.type) && !has(n, e.date)) { T['IE|' + o.id + '|' + e.date] = now; ch = true; } });
+          }
+          ns.forEach(h => { const tk = k + '|' + key + '|' + f + '|' + h; if (!os.has(h) && T[tk]) { delete T[tk]; T['R|' + tk] = now; ch = true; } });
         });
       });
-      nm.forEach((n, key) => { if (!om.has(key) && T[k + '|' + key]) { delete T[k + '|' + key]; ch = true; } });   // 戻した（足し直した）ものの印は消す
+      nm.forEach((n, key) => { if (!om.has(key) && T[k + '|' + key]) { delete T[k + '|' + key]; T['R|' + k + '|' + key] = now; ch = true; } });   // 戻した（足し直した）ものの印は消す
       if (!ch) return;
-      const lim = now - 45 * 86400000; Object.keys(T).forEach(x => { if (T[x] < lim) delete T[x]; });
+      const lim = now - 45 * 86400000; Object.keys(T).forEach(x => { if (x !== '_since' && T[x] < lim) delete T[x]; });
       ls.setItem('delMarks', JSON.stringify(T));
     } catch (e) { console.error('delMarks', e); }
   };
@@ -3953,7 +3957,7 @@ function loadData() {
     if (!cow) return;
     const eventType = rec.pregResult === 'positive' ? 'preg_positive' : 'preg_negative';
     const already = (cow.events||[]).some(e =>
-      (e.type==='preg_positive'||e.type==='preg_negative') && e.date >= rec.d
+      (e.type==='preg_positive'||e.type==='preg_negative') && (e.insemDate ? Math.abs(diffDays(e.insemDate, rec.d)) <= 3 : e.date >= rec.d)
     );
     if (already) return;
     cow.events = cow.events || [];
@@ -5118,6 +5122,9 @@ function initApp() {
   try { if (autoRestoreIbRows()) save(); } catch (e) { console.error('autoRestoreIb', e); }   // ★ 12/12
   try { if (syncCalfAutoTasks()) save(); } catch (e) { console.error('calfAutoInit', e); }
   try { if (fixEtCalfMaternal()) save(); } catch (e) { console.error('etMaternal', e); }   // ★ 12/19：ETの子の母の父をドナーの系統に直す   // ★ 12/18：開いたときに子牛の予定（ワクチン・イーエスイーなど）を作る
+  try { if (addMissingBookRowsOnce()) save(); } catch (e) { console.error('bookRows', e); }
+  try { if (cleanZeroDates()) save(); } catch (e) { console.error('zeroDates', e); }   // ★ 版0487
+  try { if (healInsemEvents()) save(); } catch (e) { console.error('healInsem', e); }   // ★ 版0486
   try { reconcileCows(null); } catch (e) { console.error('reconcile', e); }
   try { initCalfCertIssuedOnce(); } catch (e) {}
   try { fixPrefixOnlyNatIds(); } catch (e) {}
@@ -5204,6 +5211,11 @@ function migrateRetireDates() {
 function syncAbortionRecords() {
   if (typeof miscarriageRecords === 'undefined') return;
   let changed = false;
+  /* ★ 版0483：同じ牛・同じ日の流産が2件あるとき、牛の記録から自動で作った中身の空な写しだけを消す（事故の復元で12件が二重になっていた）。詳しい記録・先からある方は残す */
+  { const kill = new Set(), blank = r => r && r.fromEvent && !r.cause && !r.pregnancyMonth && !r.parity && !r.timeUnknown;
+    miscarriageRecords.forEach((r, i) => { if (!blank(r) || kill.has(r)) return;
+      if (miscarriageRecords.some((x, j) => x && x !== r && !kill.has(x) && x.cowId === r.cowId && x.date === r.date && (!blank(x) || String(x.recordedAt || '') < String(r.recordedAt || '') || (String(x.recordedAt || '') === String(r.recordedAt || '') && j < i)))) kill.add(r); });
+    if (kill.size) { miscarriageRecords = miscarriageRecords.filter(r => !kill.has(r)); changed = true; } }
   [...cows, ...(typeof retiredCows !== 'undefined' ? retiredCows : [])].forEach(c => (c.events || []).forEach(e => {
     if (e.type !== 'abortion' || !e.date) return;
     if (miscarriageRecords.some(r => r.cowId === c.id && Math.abs(diffDays(r.date, e.date)) <= 7)) return;
@@ -5580,17 +5592,17 @@ function registerEvent() {
       if (isPastRecordAI) {
         if (!isDonorAI) {
           if (pregResult === 'positive') {
-            cow.status = 'pregnant';
-            cow.events.push({type:'preg_positive', date:todayStr, memo:''});
+            const _ps = _pregIsPast(cow, implDate); if (!_ps) cow.status = 'pregnant';
+            cow.events.push({type:'preg_positive', date:todayStr, memo:'', insemDate:implDate});
             const dueDate = addDays(implDate, 285);
-            cow.dueDate = dueDate;
+            if (!_ps) cow.dueDate = dueDate;
           } else if (pregResult === 'negative') {
-            cow.status = 'open';
-            cow.events.push({type:'preg_negative', date:todayStr, memo:''});
+            if (!_pregIsPast(cow, implDate)) cow.status = 'open';
+            cow.events.push({type:'preg_negative', date:todayStr, memo:'', insemDate:implDate});
           } else {
             // pending：妊鑑タスクを補完
             if(cow.status !== 'program') cow.status = 'open';
-            const hasPreg = (cow.events||[]).some(e=>(e.type==='preg_positive'||e.type==='preg_negative')&&e.date>=implDate);
+            const hasPreg = !!pregOfInsem(cow, implDate);
             // 同じAI日に対応する妊鑑タスクがあるかチェック
             const hasTask = tasks.some(t=>t.cowId===cowId&&!t.done&&t.action.includes('妊娠鑑定')&&(!t.insemDate||t.insemDate===implDate));
             if (!hasPreg && !hasTask && !cow.calvingDate) {
@@ -5610,7 +5622,7 @@ function registerEvent() {
         schedule = [];
       } else if (pregResult === 'positive') {
         cow.status = 'pregnant';
-        cow.events.push({type:'preg_positive', date:todayStr, memo:''});
+        cow.events.push({type:'preg_positive', date:todayStr, memo:'', insemDate:implDate});
         const dueDate = addDays(implDate, 285);
         cow.dueDate = dueDate;
         tasks = tasks.filter(t=>!(t.cowId===cowId&&t.action==='🏠 産室移動'));
@@ -5626,7 +5638,7 @@ function registerEvent() {
         setTimeout(() => showDueDateResult(cowId, dueDate, addDays(dueDate,-10)), 300);
       } else if (pregResult === 'negative') {
         cow.status = 'open';
-        cow.events.push({type:'preg_negative', date:todayStr, memo:''});
+        cow.events.push({type:'preg_negative', date:todayStr, memo:'', insemDate:implDate});
         schedule = [{cowId,day:0,action:'空胎確認（AI後）',detail:'再プログラム開始を検討',color:'#ef4444',date:todayStr,priority:'high',id:Math.random().toString(36).slice(2),done:false}];
       } else {
         if(cow.status !== 'program') cow.status = 'open';
@@ -5673,16 +5685,16 @@ function registerEvent() {
       // 過去日付の記録はstatus/dueDate/tasksを変更しない（ただし妊鑑タスク補完とpregResultは処理）
       if (isPastRecord) {
         if (pregResult === 'positive') {
-          cow.status = 'pregnant';
-          cow.events.push({type:'preg_positive', date:todayStr, memo:''});
+          const _ps = _pregIsPast(cow, implDate); if (!_ps) cow.status = 'pregnant';
+          cow.events.push({type:'preg_positive', date:todayStr, memo:'', insemDate:implDate});
           const dueDate = addDays(implDate, 278);
-          cow.dueDate = dueDate;
+          if (!_ps) cow.dueDate = dueDate;
         } else if (pregResult === 'negative') {
-          cow.status = 'open';
-          cow.events.push({type:'preg_negative', date:todayStr, memo:''});
+          if (!_pregIsPast(cow, implDate)) cow.status = 'open';
+          cow.events.push({type:'preg_negative', date:todayStr, memo:'', insemDate:implDate});
         } else {
           if(cow.status !== 'program') cow.status = 'open';
-          const hasPreg = (cow.events||[]).some(e=>(e.type==='preg_positive'||e.type==='preg_negative')&&e.date>=implDate);
+          const hasPreg = !!pregOfInsem(cow, implDate);
           const hasTask = tasks.some(t=>t.cowId===cowId&&!t.done&&t.action.includes('妊娠鑑定'));
           if (!hasPreg && !hasTask && !cow.calvingDate) {
             tasks.push({cowId,day:45,action:'妊娠鑑定',detail:`ET後45日 (ET日:${fmtDate(implDate)})`,color:'#f59e0b',date:pregCheckDate,priority:'high',id:Math.random().toString(36).slice(2),done:false,insemDate:implDate});
@@ -5694,7 +5706,7 @@ function registerEvent() {
       tasks = tasks.filter(t => !(t.cowId===cowId && !t.done && (t.action.includes('妊娠鑑定') || t.action.includes('再発情'))));
       if (pregResult === 'positive') {
         cow.status = 'pregnant';
-        cow.events.push({type:'preg_positive', date:todayStr, memo:''});
+        cow.events.push({type:'preg_positive', date:todayStr, memo:'', insemDate:implDate});
         const dueDate = addDays(implDate, 278);
         cow.dueDate = dueDate;
         tasks = tasks.filter(t=>!(t.cowId===cowId&&t.action==='🏠 産室移動'));
@@ -5714,7 +5726,7 @@ function registerEvent() {
         setTimeout(() => showDueDateResult(cowId, dueDate, addDays(dueDate,-10)), 300);
       } else if (pregResult === 'negative') {
         cow.status = 'open';
-        cow.events.push({type:'preg_negative', date:todayStr, memo:''});
+        cow.events.push({type:'preg_negative', date:todayStr, memo:'', insemDate:implDate});
         schedule = [{cowId,day:0,action:'空胎確認（ET後）',detail:'再プログラム開始を検討',color:'#ef4444',date:todayStr,priority:'high',id:Math.random().toString(36).slice(2),done:false}];
       } else {
         // pending（妊鑑未実施）：statusはopenのまま（表示はisPregWaitingで妊鑑待ちになる）
@@ -6232,9 +6244,16 @@ function renderToday() {
   }
   container.innerHTML = html;
 }
-function toggleTask(id) {
+function toggleTask(id, _pgOk) {
   const task = tasks.find(t=>t.id===id);
   if (!task) return;
+  if (!task.done && !_pgOk) {   // ★ 版0486：妊娠しているかもしれない牛のPGは、いったん止める
+    let r = null; try { r = pgTaskRisk(task); } catch (e) { console.error('pgRisk', e); }
+    if (r) {
+      appConfirm(`⚠ PGを打つ前に確認してください\n\n${task.cowId} ${cowDisplayName(task.cowId) || ''}\n${pgRiskText(r)}。\n\n受胎していると、PGで流産します。先に妊娠鑑定をしてください。\n\nこの予定を「済み」にしますか？`, { ok: '確認した。済みにする', cancel: 'やめる' }).then(ok => { if (ok) toggleTask(id, true); });
+      return;
+    }
+  }
   task.done = !task.done;
   task._mt = Date.now();   // ほかの端末とまとめるとき、後からチェックした方を使う
   if (!task.done) task._undoneAt = task._mt; else delete task._undoneAt;   // 自分で外したときだけ、外したことをほかの端末にも伝える
@@ -7262,17 +7281,7 @@ function renderCowList() {
     // ② 妊鑑陰性後・次の処置なし
     if (cow.status !== 'open') return false;
     const evts = cow.events || [];
-    const lastNeg = [...evts].map((e,i)=>({e,i})).reverse().find(({e})=>e.type==='preg_negative');
-    if (!lastNeg) return false;
-    const afterNeg = evts.slice(lastNeg.i + 1);
-    const hasFollowup = afterNeg.some(e =>
-      ['ai_done','estrus','estrus_ai','estrus_et','et_done','et_recipient','cidr_ai_start'].includes(e.type)
-    );
-    const hasFutureProgram = tasks.some(t =>
-      t.cowId===cow.id && !t.done &&
-      !t.action.includes('妊娠鑑定') && !t.action.includes('再発情')
-    );
-    return !hasFollowup && !hasFutureProgram;
+    return !!negNoFollowup(cow);
     // ③ 初回受精時期（未経産・一度も受精歴なし）
     const hasEverInsem = (cow.events||[]).some(e =>
       ['ai_done','estrus','estrus_ai','estrus_et','et_done','et_recipient','cidr_ai_start'].includes(e.type)
@@ -7554,21 +7563,8 @@ function renderCowList() {
 
     // 妊鑑陰性後・次の処置なしチェック
     const events = cow.events || [];
-    const lastNegIdx = [...events].map((e,i)=>({e,i})).reverse().find(({e})=>e.type==='preg_negative');
-    const isNegNoFollowup = lastNegIdx && cow.status === 'open' && (() => {
-      // 陰性確定後に受精・プログラム開始イベントがない
-      const afterNeg = events.slice(lastNegIdx.i + 1);
-      const hasFollowupEvent = afterNeg.some(e =>
-        ['ai_done','estrus','estrus_ai','estrus_et','et_done','et_recipient','cidr_ai_start'].includes(e.type)
-      );
-      // 未完了の将来スケジュールもない（妊鑑・再発情確認以外）
-      const hasFutureProgram = tasks.some(t =>
-        t.cowId===cow.id && !t.done &&
-        !t.action.includes('妊娠鑑定') && !t.action.includes('再発情')
-      );
-      return !hasFollowupEvent && !hasFutureProgram;
-    })();
-    const negDaysSince = isNegNoFollowup ? diffDays(todayStr2, lastNegIdx.e.date) : 0;
+    const _negLeft = negNoFollowup(cow), isNegNoFollowup = !!_negLeft;
+    const negDaysSince = _negLeft ? diffDays(todayStr2, _negLeft) : 0;
 
     const calvingOverdayDays = isCalvingOverdue ? diffDays(todayStr2, cow.calvingDate) : 0;
 
@@ -8166,6 +8162,140 @@ function undoStopDonor(cowId, idx) {
   if (!e || !e._retired) return;
   delete e._retired; delete e.stoppedAt; delete e.stopMemo;
   save(); renderAll(); showCowDetail(cowId);
+}
+/* ★ 版0481：「妊鑑陰性のあと、次の処置がない」牛か（その陰性の日付を返す。ちがえば空）。
+   前は、記録の日付ではなく「入った順番」で前後を決めていた。再授精すると前の授精の「不受胎（自動）」が新しい授精より後に入るので、
+   妊鑑待ちの牛に「次のプログラムを組んでください」と出ていた（長島さん K-43 はづき）。
+   状態が空胎の牛だけを見て、陰性と同じ日か、そのあとの授精・移植・発情・プログラムがあれば出さない */
+/* ★ 版0481：妊鑑の結果 e が、授精日 ins の授精のものか。結果に授精日（insemDate）が付いていれば必ずそれで見る（連注は3日以内なら同じ）。
+   付いていない古い記録だけ、その授精の日より後・次の授精の前の日付で見る。
+   前は場所ごとに「授精の日以降の日付なら、その授精の結果」としていたので、再授精した日に付く前の授精の「不受胎（自動）」を、新しい授精の結果と取りちがえていた */
+function pregFits(e, ins, next) {
+  if (!e || !ins || (e.type !== 'preg_positive' && e.type !== 'preg_negative')) return false;
+  if (e.insemDate) return Math.abs(diffDays(e.insemDate, ins)) <= 3;
+  return e.date > ins && (!next || e.date < next);
+}
+function _nextInsemDate(cow, ins) { return ((cow && cow.events) || []).filter(x => ['ai_done', 'et_done', 'estrus_ai'].includes(x.type) && x.date > ins && diffDays(x.date, ins) > 3).map(x => x.date).sort()[0] || ''; }
+function pregOfInsem(cow, ins) { const nx = _nextInsemDate(cow, ins); return ((cow && cow.events) || []).filter(e => pregFits(e, ins, nx)).sort((a, b) => String(a.date).localeCompare(String(b.date))).pop() || null; }
+/* ★ 版0482：消したはずなのに戻ってきた予定のうち、牛の記録と食い違うものだけを見つける。勝手には消さず、一覧を見せて聞く。
+   ・妊娠中でないのに「分娩予定」「産室移動」が残っている
+   ・妊鑑の結果が出ているのに「CIDR挿入（？保留）」が残っている
+   ・授精・移植して妊鑑待ち（または妊娠中）なのに、その前に始めたプログラムのPG・E2・CIDR・AIが残っている */
+/* ★ 版0486：この牛は「妊娠しているかもしれない」か。牛の記録だけでなく授精簿も見る。
+   （r40：12/13の移植が授精簿と在庫には残っていたのに、牛の記録から抜けて、空胎とまちがえられた）
+   返すもの：null＝心配なし ／ {kind:'preg'}＝妊娠中 ／ {kind:'wait', date, et}＝その日の授精・移植の結果がまだ */
+function pregRisk(cowId, asOf) {
+  const r = _pregRisk0(cowId, asOf); if (r) return r;
+  // 画面で「妊鑑待ち」になる牛は、必ず心配ありにする（採卵のあとPGを打たなかったドナー：b96・b74 など）
+  const c = cows.find(x => x.id === cowId), T = asOf || today(); if (!c) return null;
+  { const sn = c.importSnap; if (sn && sn.daysAI > 0 && (!(sn.dim > 0) || sn.daysAI < sn.dim) && !(c.events || []).some(e => e && e.type !== 'move' && e.type !== 'note')) return { kind: 'snap', days: sn.daysAI }; }   // ★ 版0487：取り込んだ一覧では授精済みなのに、授精日が入っていない牛
+  if (cowDisplayStatus(c).key !== 'wait') return null;
+  const x = (c.events || []).filter(e => e && e.date && e.date <= T && ['ai_done', 'et_done', 'estrus_ai'].includes(e.type)).sort((a, b) => a.date.localeCompare(b.date)).pop();
+  return x ? { kind: 'wait', date: x.date, et: x.type === 'et_done', days: diffDays(T, x.date), pos: false } : null;
+}
+function _pregRisk0(cowId, asOf) {
+  const c = cows.find(x => x.id === cowId); if (!c) return null; const T = asOf || today();
+  if (c.status === 'pregnant') return { kind: 'preg', due: c.dueDate || '' };
+  const ev = (c.events || []).filter(e => e && e.date && !e._retired), bk = (insemBookRecords || []).filter(r => r && r.t === cowId && r.d && r.d <= T && !r.donorAI);
+  const L = ev.filter(e => ['ai_done', 'et_done', 'estrus_ai'].includes(e.type) && !e.donorAI && e.date <= T).map(e => ({ d: e.date, et: e.type === 'et_done' })).concat(bk.map(r => ({ d: r.d, et: r.insemType === 'et' }))).sort((a, b) => a.d.localeCompare(b.d));
+  const x = L[L.length - 1]; if (!x || diffDays(T, x.d) > 120) return null;
+  const near = d => d && Math.abs(diffDays(d, x.d)) <= 3;
+  if (ev.some(e => ['calving', 'abortion', 'miscarriage'].includes(e.type) && e.date >= x.d) || (c.calvingDate && c.calvingDate >= x.d)) return null;
+  if (ev.some(e => e.donorAI && e.date > x.d) || ev.some(e => DONOR_PROG_TYPES.includes(e.type) && e.date > x.d)) return null;
+  const rs = ev.filter(e => /^preg_(positive|negative)$/.test(e.type) && e.date > x.d && (e.insemDate ? near(e.insemDate) : true)).sort((a, b) => a.date.localeCompare(b.date)).pop();
+  const br = bk.filter(r => near(r.d)).map(r => r.pregResult || (r.m === '+' ? 'positive' : r.m === '-' ? 'negative' : '')).filter(r => r === 'positive' || r === 'negative');
+  if (rs ? rs.type === 'preg_negative' : br.length && br.every(r => r === 'negative')) return null;
+  if (ev.some(e => ['estrus', 'estrus_et', 'heat'].includes(e.type) && e.date <= T && diffDays(e.date, x.d) >= 5)) return null;   // 発情が来た
+  return { kind: 'wait', date: x.d, et: x.et, days: diffDays(T, x.d), pos: !!(rs || br.includes('positive')) };
+}
+const _PG_TASK = /PG|ジノプロスト|レジプロン|プロスタ/;
+function pgTaskRisk(t) {   // その予定がPGで、打つ牛が妊娠しているかもしれないとき
+  if (!t || t.done || !t.cowId || t.tag === 'pg_rescue' || /PGレスキュー/.test(t.action || '') || !_PG_TASK.test(t.action || '')) return null;
+  if (t.role === 'donor' || /^ドナー|採卵|前処置|FSH/.test(t.action || '')) return null;
+  const c = cows.find(x => x.id === t.cowId); if (!c) return null;
+  if (t.role === 'recipient' && /^【受卵牛】/.test(t.action || '') && (c.role || '') !== 'recipient') return null;   // ドナーについている受卵牛用の枠
+  return pregRisk(t.cowId);
+}
+function pgRiskText(r) { return r.kind === 'snap' ? `取り込んだ一覧では授精済み（授精後${r.days}日）なのに、授精日が入っていません` : r.kind === 'preg' || r.pos ? '妊娠中の牛です' : `${+r.date.slice(5, 7)}/${+r.date.slice(8)}に${r.et ? '移植' : '授精'}（${r.days}日前）。妊鑑の結果がまだです`; }
+/* ★ 版0486：授精簿にあるのに牛の記録に無い授精・移植を、牛の記録に足す（授精簿はさわらない）。
+   直近40日（消した印が残っている45日の内側）・結果が陰性でない・そのあと分娩や流産がない牛だけ。自分で消した記録（消した印がある）は戻さない */
+/* 取り込みで入った「0000-00-00」の授精と、その授精から作った日付のない妊鑑の予定を片づける（本物の記録ではない。在籍牛一覧から入れた分だけ） */
+/* ★ 版0487：太田牧場：ストーリーにはあるのに授精簿に無いAI 4件を、ストーリーの中身のまま授精簿に戻す（1回だけ。あとで消したら戻さない）。精液の在庫は変えない */
+function addMissingBookRowsOnce() {
+  if (!(window.FARM_CFG && FARM_CFG.farmId === 'ota')) return 0; let n = 0;
+  [['1374266658', '2026-11-07'], ['1368936185', '2026-11-08'], ['1393937805', '2026-11-08'], ['1361034550', '2026-12-09']].forEach(([nid, d]) => {
+    const c = cows.find(x => String(x.nationalId || '').replace(/\D/g, '') === nid); if (!c || c['_bk487_' + d]) return;
+    const e = (c.events || []).find(x => x && x.type === 'ai_done' && x.date === d); if (!e) return;
+    c['_bk487_' + d] = 1; c._mt = Date.now(); n++;
+    if (insemBookRecords.some(r => r && r.t === c.id && r.d === d)) return;
+    const P = String(e.memo || '').split(' ／ '), sm = (P.find(x => x.startsWith('精液:')) || '').slice(3).trim();
+    insemBookRecords.push({ d, t: c.id, c: `${nid}[${c.name || ''}]`, s: sm, n: '', q: '', m: P.filter(x => !x.startsWith('精液:')).join(' ／ '), op: '', y: 'R' + (+d.slice(0, 4) - 2018), _new: true, donorAI: false, insemType: 'ai', pregResult: null, id: 'ib487' + nid.slice(5) + d.slice(5).replace('-', ''), _mt: Date.now() });
+  });
+  return n;
+}
+function cleanZeroDates() {
+  const z = d => /^0000/.test(String(d || '')), imp = x => /在籍牛一覧から/.test(String(x || '')); let n = 0;
+  cows.concat(retiredCows || []).forEach(c => { const a = (c.events || []).length; if (!a && !z(c.aiDate)) return;
+    c.events = (c.events || []).filter(e => !(e && z(e.date) && imp(e.memo))); let ch = c.events.length !== a; if (z(c.aiDate)) { delete c.aiDate; ch = true; } if (ch) { c._mt = Date.now(); n++; } });
+  const b = insemBookRecords.length; insemBookRecords = insemBookRecords.filter(r => !(r && z(r.d) && imp(r.m))); n += b - insemBookRecords.length;
+  const t = tasks.length; tasks = tasks.filter(x => !(x && !x.done && z(x.insemDate) && /NaN/.test(String(x.date)))); n += t - tasks.length;
+  return n;
+}
+function healInsemEvents() {
+  let n = 0; const T = today(); let M = {}; try { M = JSON.parse(_store.getItem('delMarks') || '{}') || {}; } catch (e) {}
+  (insemBookRecords || []).forEach(r => {
+    if (!r || !r.t || !/^\d{4}-\d{2}-\d{2}$/.test(r.d || '') || r.d > T || diffDays(T, r.d) > 40 || r.donorAI || r.pregResult === 'negative' || r.m === '-') return;
+    if (r.insemType !== 'et' && r.insemType !== 'ai') return;
+    const c = cows.find(x => x.id === r.t); if (!c) return; const ev = c.events || (c.events = []), ty = r.insemType === 'et' ? 'et_done' : 'ai_done';
+    if (ev.some(e => e && ['ai_done', 'et_done', 'estrus_ai'].includes(e.type) && Math.abs(diffDays(e.date, r.d)) <= 1)) return;
+    if (ev.some(e => e && ['calving', 'abortion', 'miscarriage'].includes(e.type) && e.date >= r.d)) return;
+    if (M['IE|' + c.id + '|' + r.d]) return;   // 自分で消した
+    let memo = r.s ? (ty === 'et_done' ? '胚番号:' : '精液:') + r.s : '';
+    if (c.id === 'r40' && r.d === '2026-12-13' && r.s === '26L13B2-1') memo = '胚番号:26L13B2-1 ドナー:ほしたか CMA 🌱新鮮胚';   // 12/19のバックアップと同じ中身に戻す
+    ev.push({ type: ty, date: r.d, memo, donorAI: false, _healed: today() }); ev.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+    c._mt = Date.now(); n++;
+  });
+  return n;
+}
+function ghostTasks() {
+  const out = [];
+  cows.forEach(c => {
+    const L = tasks.filter(t => t && t.cowId === c.id && !t.done && t.date); if (!L.length) return;
+    const ev = c.events || [], st = cowDisplayStatus(c).key;
+    const X = ev.filter(e => e && e.date && ['ai_done', 'et_done'].includes(e.type) && !e.donorAI).map(e => e.date).sort().pop() || '';
+    const isEt = ev.some(e => e && e.type === 'et_done' && e.date === X);
+    const prog = X && ev.some(e => e && !e._retired && PROG_START_TYPES.includes(e.type) && e.date > X);
+    L.forEach(t => {
+      const a = String(t.action || '');
+      if (a === '分娩予定' || a === '🏠 産室移動') { if (c.status !== 'pregnant' && !c.dueDate) out.push({ t, why: '今は妊娠中ではありません' }); else if (L.find(x => x.action === a && x.date === t.date) !== t) out.push({ t, why: '同じ予定が2つあります（1つは残します）' }); return; }
+      if (t.holdCidr) { const r = pregOfInsem(c, t.holdCidr.ins); if (r) out.push({ t, why: `妊鑑は${r.type === 'preg_positive' ? '陽性' : '陰性'}と出ています` }); return; }
+      if (!X || prog || (st !== 'wait' && st !== 'pregnant') || /^ドナー|採卵|前処置/.test(a)) return;
+      if (/CIDR|PG|E2|人工授精/.test(a) && (t.date < X || diffDays(t.date, X) > 3)) out.push({ t, why: `${fmtDate(X)}に${isEt ? '移植' : '授精'}済み（${st === 'wait' ? '妊鑑待ち' : '妊娠中'}）` });
+    });
+  });
+  return out;
+}
+async function askGhostTasks() {
+  if (window._tabStopped || window._ghostAsked) return; window._ghostAsked = true;
+  const G = ghostTasks(); if (!G.length) return;
+  const sig = today() + '|' + G.map(g => g.t.id).sort().join(); try { if (localStorage.getItem('_ghostNo') === sig) return; } catch (e) {}
+  const by = new Map(); G.forEach(g => { const k = g.t.cowId + '|' + g.why; if (!by.has(k)) by.set(k, { id: g.t.cowId, why: g.why, L: [] }); by.get(k).L.push(g.t); });
+  const msg = `牛の記録と合わない予定が ${G.length}件あります。\n前に消した予定が戻ってきたものかもしれません。\n\n` + [...by.values()].map(b => `■ ${b.id} ${cowDisplayName(b.id) || ''}\n${b.why}\n` + b.L.sort((x, y) => x.date.localeCompare(y.date)).map(t => `・${+t.date.slice(5, 7)}/${+t.date.slice(8)} ${t.action}`).join('\n')).join('\n\n') + '\n\nこの予定を削除しますか？牛の記録や授精簿は変わりません。';
+  if (!await appConfirm(msg, { ok: `${G.length}件を削除する`, cancel: '残しておく' })) { try { localStorage.setItem('_ghostNo', sig); } catch (e) {} return; }
+  const ids = new Set(G.map(g => g.t.id)), still = new Set(ghostTasks().map(g => g.t.id));
+  armUndo(`合わない予定を${ids.size}件消しました`);
+  tasks = tasks.filter(t => !(ids.has(t.id) && still.has(t.id) && !t.done));
+  save(); renderAll();
+}
+function negNoFollowup(cow) {
+  if (!cow || cow.status !== 'open' || cowDisplayStatus(cow).key !== 'open') return '';
+  const ev = cow.events || [], neg = ev.filter(e => e && e.type === 'preg_negative' && e.date).map(e => e.date).sort().pop();
+  if (!neg) return '';
+  const calv = [cow.calvingDate, ...ev.filter(e => e && e.type === 'calving').map(e => e.date)].filter(Boolean).sort().pop();
+  if (calv && calv > neg) return '';
+  if (ev.some(e => e && e.date >= neg && !e._retired && (['ai_done', 'estrus', 'heat', 'estrus_ai', 'estrus_et', 'et_done'].includes(e.type) || PROG_START_TYPES.includes(e.type)))) return '';
+  if (tasks.some(t => t.cowId === cow.id && !t.done && !String(t.action || '').includes('妊娠鑑定') && !String(t.action || '').includes('再発情'))) return '';
+  return neg;
 }
 function cowDisplayStatus(cow) {
   if (!cow) return { key: 'open', label: '空胎' };
@@ -10238,6 +10368,7 @@ function _insemOutcomes(statsDateFrom, statsDateTo) {
       const evts = cow ? (cow.events||[]).slice().sort((a,b)=>a.date.localeCompare(b.date)) : [];
       const pregSearch = evts.filter(e => {
         if (e.type !== 'preg_positive' && e.type !== 'preg_negative') return false;
+        if (e.insemDate) return Math.abs(diffDays(e.insemDate, rec.date)) <= 3;   // ★ 版0481：前の授精の結果を数えない
         if (e.date < rec.date) return false;
         if (nextAny && e.date >= nextAny.date) return false;
         return true;
@@ -19360,21 +19491,39 @@ async function openLostRecover() {
   const db = window._fbDb, key = String(window._DATA_PATH || '').split('/').pop();
   if (db && key) {
     appAlert('バックアップを調べています…');
-    for (let i = 0; i <= 3; i++) {
+    for (let i = 0; i <= 8; i++) {   /* ★ 版0476：3日前までしか見ていなかったので、自動バックアップが残っている8日前まで見る */
       const d = addDays(today(), -i);
       for (const k of ['cows', 'calves', 'tasks', 'calvingRecords']) {
         try {
           const v = (await db.ref(`backups/${key}/${d}/${k}`).once('value')).val(); if (!v) continue;
           const L = typeof v === 'string' ? JSON.parse(v) : v; if (!Array.isArray(L)) continue;
-          (k === 'cows' ? srcCows : k === 'calves' ? srcCalves : k === 'calvingRecords' ? srcRecs : srcTasks).push(...L.map(o => ({ o, from: fmtDate(d) + 'のバックアップ' })));
+          (k === 'cows' ? srcCows : k === 'calves' ? srcCalves : k === 'calvingRecords' ? srcRecs : srcTasks).push(...L.map(o => ({ o, day: d, from: fmtDate(d) + 'のバックアップ' })));
         } catch (e) {}
       }
     }
     try { closeModal('modal-confirm'); } catch (e) {}
   }
+  const lim3 = addDays(today(), -3);
+  const old3 = x => x.day && x.day < lim3;   // ★ 版0478：3日より前のバックアップは「牛ごと消えた」を探すときだけ使う（古い日まで広げると、わざと消した重複記録まで出てくるため）
   const items = [], seen = new Set();
+  window._lostCowSeen = new Set();   /* ★ 版0477：開くたびに数え直す */
   const add = (kind, id, label, data, from) => { const u = kind + '|' + id + '|' + JSON.stringify(data); if (seen.has(u)) return; seen.add(u); items.push({ kind, id, label, data, from }); };
-  srcCows.forEach(({ o, from }) => {
+  /* ★ 版0476：牛そのものが消えている場合に、まるごと戻せるようにした。
+     今までは下の forEach が「今いない牛は飛ばす」作りだったので、牛ごと消えると
+     「消えた記録を戻す」にも一切出てこなかった。子牛（calf）は前から拾えていた */
+  /* ★ 版0478：変更履歴は古い順に入っているので、新しい順に並べかえてから探す（消える直前の中身で戻すため）。バックアップは新しい日から順に入っている */
+  const goneSrc = srcCows.filter(x => !x.day).reverse().concat(srcCows.filter(x => x.day));
+  goneSrc.forEach(({ o, from }) => {
+    if (!o || !o.id || cows.some(x => x.id === o.id)) return;
+    if ((typeof retiredCows !== 'undefined' ? retiredCows : []).some(x => x && x.id === o.id)) return;   // 廃用・死亡に移っただけなら出さない
+    if (o.earTagId && cows.some(x => x.earTagId && x.earTagId === o.earTagId)) return;                   // 同じ耳標の牛がもういるなら出さない
+    /* ★ 版0477：同じ牛がバックアップの日付ごとに何度も並ぶと選べないので、
+       いちばん新しい日（＝消える直前）のものだけ出す */
+    if (!window._lostCowSeen) window._lostCowSeen = new Set();
+    if (window._lostCowSeen.has(o.id)) return; window._lostCowSeen.add(o.id);
+    add('cowGone', o.id, `🐄 牛ごと消えている　${o.id} ${o.name || ''}　${o.earTagId || ''}${o.nationalId ? '・' + o.nationalId : ''}`, o, from);
+  });
+  srcCows.filter(x => !old3(x)).forEach(({ o, from }) => {
     const c = cows.find(x => x.id === o.id); if (!c) return;
     (o.events || []).filter(e => e && e.type === 'move').forEach(e => { if (!(c.events || []).some(x => x.type === 'move' && x.date === e.date && x.to === e.to)) add('cowMove', c.id, `${c.id} ${cowDisplayName(c.id) || ''}　${fmtDate(e.date)} → ${e.to}`, e, from); });
     (o.tags || []).forEach(t => { if (!(c.tags || []).includes(t)) add('tag', c.id, `${c.id} ${cowDisplayName(c.id) || ''}　🏷 ${t}`, t, from); });
@@ -19382,36 +19531,36 @@ async function openLostRecover() {
     if (o.calvingDate && (!c.calvingDate || o.calvingDate > c.calvingDate)) add('calving', c.id, `${c.id} ${cowDisplayName(c.id) || ''}　🍼 お産 ${fmtDate(o.calvingDate)}（今は「${c.status === 'pregnant' ? '妊娠中' : c.status || ''}」）`,
       { calvingDate: o.calvingDate, status: o.status, lactation: o.lactation, dueDate: o.dueDate || null, ev: (o.events || []).filter(e => e && e.type === 'calving' && e.date === o.calvingDate) }, from);
   });
-  srcCalves.forEach(({ o, from }) => {
+  srcCalves.filter(x => !old3(x)).forEach(({ o, from }) => {
     if (!o || !o.id || calves.some(x => x.id === o.id)) return;
     if (o.earTagId && calves.some(x => x.earTagId && x.earTagId === o.earTagId)) return;
     add('calf', o.id, `🍼 子牛 ${o.earTagId || '耳標なし'}　${o.dob ? fmtDate(o.dob) + '生まれ' : ''}　母 ${o.damId || '?'}${o.sex ? '・' + (o.sex === '雄' ? '♂' : o.sex === '雌' ? '♀' : o.sex) : ''}`, o, from);
   });
-  srcRecs.forEach(({ o, from }) => {
+  srcRecs.filter(x => !old3(x)).forEach(({ o, from }) => {
     if (!o || !o.id || calvingRecords.some(x => x.id === o.id)) return;
     add('calvRec', o.id, `📋 分娩記録 ${o.date ? fmtDate(o.date) : ''}　母 ${o.cowId || o.damId || '?'}`, o, from);
   });
-  srcCalves.forEach(({ o, from }) => {
+  srcCalves.filter(x => !old3(x)).forEach(({ o, from }) => {
     const c = calves.find(x => x.id === o.id); if (!c) return;
     (o.moves || []).forEach(m => { if (m && !(c.moves || []).some(x => x.date === m.date && x.to === m.to)) add('calfMove', c.id, `子牛 ${c.earTagId || c.id}　${fmtDate(m.date)} → ${m.to}`, m, from); });
     (o.tags || []).forEach(t => { if (!(c.tags || []).includes(t)) add('calfTag', c.id, `子牛 ${c.earTagId || c.id}　🏷 ${t}`, t, from); });
   });
   // この端末の予定の控え（4日分）
   try { (JSON.parse(localStorage.getItem('taskJournal') || '[]') || []).forEach(x => srcTasks.push({ o: x.o, from: 'この端末の控え ' + String(x.t).slice(5, 16).replace('T', ' ') })); } catch (e) {}
-  srcTasks.forEach(({ o, from }) => {
+  srcTasks.filter(x => !old3(x)).forEach(({ o, from }) => {
     if (!o || !o.done) return; const t = tasks.find(x => x.id === o.id); if (!t || t.done) return;
     add('taskDone', t.id, `${fmtDate(t.date)} ${t.cowId}　${t.action}`, null, from);
   });
   // ★ 2026/11/21：消えた予定（まだ済んでいないもの・済んだもの）。いま無い予定で、牛がいて、日付が7日前より後のもの
   { const lim = addDays(today(), -7), seenT = new Set();
-    srcTasks.slice().reverse().forEach(({ o, from }) => {
+    srcTasks.filter(x => !old3(x)).reverse().forEach(({ o, from }) => {
       if (!o || !o.id || seenT.has(o.id) || tasks.some(x => x.id === o.id)) return; seenT.add(o.id);
       if ((o.date || '') < lim || !cows.some(c => c.id === o.cowId)) return;
       if (tasks.some(x => x.cowId === o.cowId && x.date === o.date && x.action === o.action)) return;
       add('taskGone', o.id, `${fmtDate(o.date)} ${o.cowId} ${cowDisplayName(o.cowId) || ''}　${o.action}${o.done ? '（済）' : ''}`, o, from);
     }); }
   // ★ 2026/11/21：消えた記録（授精・移植・プログラム開始・妊鑑・発情・メモなど）。お産と移動は上で見ている
-  srcCows.forEach(({ o, from }) => {
+  srcCows.filter(x => !old3(x)).forEach(({ o, from }) => {
     const c = cows.find(x => x.id === o.id); if (!c) return;
     (o.events || []).forEach(e => {
       if (!e || !e.type || ['move', 'calving'].includes(e.type)) return;
@@ -19431,21 +19580,89 @@ async function openLostRecover() {
       add('ibFromEv', c.id, `${c.id} ${cowDisplayName(c.id) || ''}　${fmtDate(e.date)} ${isEt ? '🧬 移植' : '💉 AI'}${no ? '　' + no : ''}`, e, '牛の記録（ストーリー）');
     })); }
   _lostData = items;
+  try { _bulkB = await bulkRestoreScan(); } catch (e) { console.error('bulkScan', e); _bulkB = null; }
   document.getElementById('lost-modal')?.remove();
-  const G = [['ibFromEv', '📒 授精簿に無い授精・移植（牛の記録にはある。戻すと在庫も1本引きます）'], ['cowEvent', '📝 記録（授精・移植・プログラム・妊鑑など）'], ['taskGone', '📅 消えた予定'], ['calving', '🍼 お産（母牛）'], ['calf', '🍼 子牛'], ['calvRec', '📋 分娩記録'], ['cowMove', '🏠 牛舎の移動（親牛）'], ['calfMove', '🏠 牛舎の移動（子牛）'], ['tag', '🏷 タグ（親牛）'], ['calfTag', '🏷 タグ（子牛）'], ['taskDone', '✓ タスクのチェック']];
+  const G = [['cowGone', '🐄 消えた牛（まるごと戻します）'], ['ibFromEv', '📒 授精簿に無い授精・移植（牛の記録にはある。戻すと在庫も1本引きます）'], ['cowEvent', '📝 記録（授精・移植・プログラム・妊鑑など）'], ['taskGone', '📅 消えた予定'], ['calving', '🍼 お産（母牛）'], ['calf', '🍼 子牛'], ['calvRec', '📋 分娩記録'], ['cowMove', '🏠 牛舎の移動（親牛）'], ['calfMove', '🏠 牛舎の移動（子牛）'], ['tag', '🏷 タグ（親牛）'], ['calfTag', '🏷 タグ（子牛）'], ['taskDone', '✓ タスクのチェック']];
   const w = document.createElement('div'); w.id = 'lost-modal';
   w.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:9300;display:flex;align-items:center;justify-content:center;padding:12px;';
   w.innerHTML = `<div style="background:var(--bg2);border:1px solid var(--border);border-radius:14px;padding:16px;width:100%;max-width:560px;max-height:92vh;max-height:92dvh;overflow:auto;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><b>🩹 消えた記録を取り戻す（授精・予定・お産・移動・タグ・チェック）</b><button class="modal-close" onclick="document.getElementById('lost-modal').remove()">✕</button></div>
-    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.6;">ここ3日の変更履歴とクラウドのバックアップにあって、今は無いものです。わざと消したものはチェックを外してください。</div>
+    
+    ${bulkRestoreHTML(_bulkB)}
+    <details><summary style="font-size:13px;color:var(--muted);cursor:pointer;padding:6px 0;">1件ずつ選んで戻す（牛の中の記録・予定・タグなど）</summary>
+    <div style="font-size:12px;color:var(--warn);margin:4px 0 8px;line-height:1.6;">わざと消した重複の記録も混ざっています。必要なものだけ選んでください。</div>
     ${items.length ? G.map(([k, l]) => { const L = items.map((x, i) => ({ x, i })).filter(o => o.x.kind === k); if (!L.length) return '';
       return `<div style="font-size:13px;font-weight:700;margin:12px 0 4px;">${l}（${L.length}）　<button class="st-act" onclick="document.querySelectorAll('.lost-${k}').forEach(c=>c.checked=true)">全部</button> <button class="st-act" onclick="document.querySelectorAll('.lost-${k}').forEach(c=>c.checked=false)">外す</button></div>
-        <div style="max-height:30vh;max-height:30dvh;overflow:auto;">${L.map(({ x, i }) => `<label style="display:flex;gap:8px;align-items:flex-start;justify-content:flex-start;font-size:13px;padding:6px 2px;border-bottom:1px solid var(--border);text-transform:none;letter-spacing:0;font-weight:400;color:var(--text);"><input type="checkbox" class="lost-${k} lost-c" data-i="${i}" checked style="width:18px;height:18px;flex:none;margin:2px 0 0;"><span style="text-align:left;">${_stEsc(x.label)}<br><span style="font-size:11px;color:var(--muted);">${_stEsc(x.from)}</span></span></label>`).join('')}</div>`; }).join('')
+        <div style="max-height:30vh;max-height:30dvh;overflow:auto;">${L.map(({ x, i }) => `<label style="display:flex;gap:8px;align-items:flex-start;justify-content:flex-start;font-size:13px;padding:6px 2px;border-bottom:1px solid var(--border);text-transform:none;letter-spacing:0;font-weight:400;color:var(--text);"><input type="checkbox" class="lost-${k} lost-c" data-i="${i}" style="width:18px;height:18px;flex:none;margin:2px 0 0;"><span style="text-align:left;">${_stEsc(x.label)}<br><span style="font-size:11px;color:var(--muted);">${_stEsc(x.from)}</span></span></label>`).join('')}</div>`; }).join('')
       + `<button class="btn btn-primary" style="width:100%;margin-top:12px;" onclick="runLostRecover()">チェックしたものを戻す</button>`
-      : '<div style="font-size:13px;color:var(--accent);">✓ 消えているものは見つかりませんでした</div>'}
-  </div>`;
+      : '<div style="font-size:13px;color:var(--accent);">✓ ほかに消えているものは見つかりませんでした</div>'}
+  </details></div>`;
   document.body.appendChild(w);
 }
+/* ★ 版0479：バックアップの1日分と今を比べて、「今は無い1件」だけを足す。今ある記録は1文字も変えない。
+   牛の中の1つ1つの記録（わざと消した重複の授精など）には触らない */
+async function bulkRestoreScan() {
+  const db = window._fbDb, key = String(window._DATA_PATH || '').split('/').pop(); if (!db || !key) return null;
+  const P = v => { try { const x = typeof v === 'string' ? JSON.parse(v) : v; return x || null; } catch (e) { return null; } };
+  const days = [];
+  for (let i = 0; i <= 8; i++) { const d = addDays(today(), -i); try { const c = P((await db.ref(`backups/${key}/${d}/cows`).once('value')).val()), r = P((await db.ref(`backups/${key}/${d}/calvingRecords`).once('value')).val()); if (Array.isArray(c) && c.length) days.push({ d, n: c.length + (Array.isArray(r) ? r.length : 0) }); } catch (e) {} }
+  if (!days.length) return null;
+  const mx = Math.max(...days.map(x => x.n)), day = days.find(x => x.n >= mx * 0.95).d;   // 減る前の日のうち、いちばん新しい日
+  const all = {}; for (const k of ['cows', 'calves', 'calvingRecords', 'retiredCows', 'insemBookRecords', 'miscarriageRecords', 'transferBook', 'collectionRecordsNew', 'semenInventory', 'embryoInventory', 'fatteningRecords', 'tasks']) { try { const v = P((await db.ref(`backups/${key}/${day}/${k}`).once('value')).val()); all[k] = Array.isArray(v) ? v : []; } catch (e) { all[k] = []; } }
+  const ids = L => new Set((L || []).map(x => x && String(x.id))), nid = x => String((x && x.nationalId) || '').replace(/\D/g, '');
+  const cowIds = ids(cows), calfIds = ids(calves), retIds = ids(retiredCows), nids = new Set([...cows, ...retiredCows, ...calves].map(nid).filter(x => x.length >= 9));
+  const out = {};
+  out.cows = all.cows.filter(c => c && c.id && !cowIds.has(String(c.id)) && !retIds.has(String(c.id)) && !(nid(c).length >= 9 && [...cows, ...retiredCows].some(x => nid(x) === nid(c))));
+  const backIds = ids(out.cows);
+  out.calves = all.calves.filter(c => c && c.id && !calfIds.has(String(c.id)) && !(nid(c).length >= 9 && nids.has(nid(c))));
+  out.calvingRecords = all.calvingRecords.filter(r => r && r.id && !ids(calvingRecords).has(String(r.id)));
+  out.retiredCows = all.retiredCows.filter(c => c && c.id && !retIds.has(String(c.id)) && !cowIds.has(String(c.id)));
+  { const ck = r => `${r.d}|${String(r.t || '').toLowerCase()}`, n = new Map(); insemBookRecords.forEach(r => r && n.set(ck(r), (n.get(ck(r)) || 0) + 1));
+    const idn = ids(insemBookRecords.filter(r => r && r.id)); let TB = {}; try { TB = _ibTombOf(); } catch (e) {}
+    out.insemBookRecords = all.insemBookRecords.filter(r => { if (!r || !r.d) return false; if (r.id && idn.has(String(r.id))) return false; if (TB(r)) return false; const c = n.get(ck(r)) || 0; if (c > 0) { n.set(ck(r), c - 1); return false; } return true; }); }
+  [['miscarriageRecords', miscarriageRecords], ['transferBook', transferBook], ['collectionRecordsNew', collectionRecordsNew], ['semenInventory', semenInventory], ['embryoInventory', embryoInventory], ['fatteningRecords', fatteningRecords]].forEach(([k, L]) => { const h = ids(L); out[k] = all[k].filter(x => x && x.id != null && !h.has(String(x.id))); });
+  { const mk = r => `${r.cowId}|${r.date}`, h = new Set((miscarriageRecords || []).map(mk)); out.miscarriageRecords = out.miscarriageRecords.filter(r => !h.has(mk(r))); }   // 流産記録は、開いたときに牛の記録から自動で作り直されるので、同じ牛・同じ日は足さない
+  { const h = ids(tasks); out.tasks = all.tasks.filter(t => t && t.id && !h.has(String(t.id)) && (backIds.has(String(t.cowId)) || t.done)); }
+  { let v = {}; try { v = P((await db.ref(`backups/${key}/${day}/insemBookEdits`).once('value')).val()) || {}; } catch (e) {}
+    out.insemBookEdits = Array.isArray(v) ? [] : Object.keys(v).filter(k => !(k in (insemBookEdits || {}))).map(k => ({ k, v: v[k] })); }
+  return { day, out };
+}
+const _BULK_LBL = { cows: '🐄 牛', calves: '🍼 子牛', calvingRecords: '📋 分娩記録', retiredCows: '🏁 廃用・死亡', insemBookRecords: '📒 授精簿の行', insemBookEdits: '📒 授精簿の手直し', miscarriageRecords: '🌀 流産記録', transferBook: '移植簿', collectionRecordsNew: '採卵記録', semenInventory: '精液の在庫', embryoInventory: '受精卵の在庫', fatteningRecords: '肥育成績', tasks: '📅 予定（戻す牛の予定・済みの予定）' };
+function bulkRestoreHTML(b) {
+  const E = _stEsc, ks = b ? Object.keys(_BULK_LBL).filter(k => b.out[k] && b.out[k].length) : [];
+  if (!ks.length) return '<div style="font-size:14px;color:var(--accent);font-weight:700;margin:6px 0 12px;">✓ まるごと消えている牛や記録はありません</div>';
+  const nm = b.out.cows.concat(b.out.calves).map(c => `${c.id && String(c.id).length < 9 ? c.id : (c.earTagId || '')} ${c.name || ''}`.trim());
+  return `<div style="border:2px solid var(--accent);border-radius:12px;padding:12px;margin-bottom:14px;"><div style="font-size:15px;font-weight:800;line-height:1.5;">${fmtDate(b.day)}のバックアップにあって、今は無いもの</div>
+    ${ks.map(k => `<div style="display:flex;justify-content:space-between;gap:8px;font-size:14px;padding:5px 0;border-bottom:1px solid var(--border);"><span style="overflow-wrap:anywhere;">${_BULK_LBL[k]}</span><b style="white-space:nowrap;">${b.out[k].length}件</b></div>`).join('')}
+    ${nm.length ? `<div style="font-size:12px;color:var(--muted);line-height:1.6;margin-top:8px;overflow-wrap:anywhere;">${E(nm.join('、'))}</div>` : ''}
+    <button class="btn btn-primary" style="width:100%;margin-top:12px;white-space:normal;font-size:15px;" onclick="bulkRestoreRun()">無くなったものだけ、全部戻す</button>
+    <div style="font-size:12px;color:var(--muted);line-height:1.6;margin-top:6px;">今ある記録は変えません。在庫の本数も引きません。戻す前の状態もクラウドに控えます。</div></div>`;
+}
+let _bulkB = null, _bulkBusy = false;
+async function bulkRestoreRun() {
+  if (_bulkBusy) return; _bulkBusy = true;
+  try {
+    const db = window._fbDb, key = String(window._DATA_PATH || '').split('/').pop(), b = await bulkRestoreScan();   // 押した時点でもう一度比べる
+    if (!b) { appAlert('バックアップを読めませんでした。何も変えていません'); return; }
+    // 戻す前の状態と、使うバックアップを、8日で消えない場所に控える。控えられなければ中止
+    try {
+      const now = {}; Object.keys(_BULK_LBL).forEach(k => { const v = _store.getItem(k); if (v) now[k] = v; });
+      await db.ref(`backups/${key}/_before_${today()}_${Date.now().toString(36)}`).set(now);
+      const g = (await db.ref(`backups/${key}/${b.day}`).once('value')).val(); await db.ref(`backups/${key}/_keep_${b.day}`).set(g);
+    } catch (e) { appAlert('戻す前の控えを保存できなかったので、中止しました。何も変えていません'); return; }
+    const t = Date.now(), cp = x => { const o = JSON.parse(JSON.stringify(x)); o._mt = t; return o; }, O = b.out;
+    const T = { cows, calves, calvingRecords, retiredCows, insemBookRecords, miscarriageRecords, transferBook, collectionRecordsNew, semenInventory, embryoInventory, fatteningRecords, tasks };
+    armUndo('消えた記録を戻しました');
+    let n = 0; Object.keys(T).forEach(k => (O[k] || []).forEach(x => { T[k].push(cp(x)); n++; }));
+    (O.insemBookEdits || []).forEach(x => { insemBookEdits[x.k] = x.v; n++; });
+    if (farmTargets && Array.isArray(farmTargets._deletedCows)) { const g = new Set(O.cows.map(c => c.id)); farmTargets._deletedCows = farmTargets._deletedCows.filter(i => !g.has(i)); }
+    window._histAuto = true; try { save(); } finally { window._histAuto = false; try { _histReset(); } catch (e) {} }
+    try { renderAll(); } catch (e) {}
+    document.getElementById('lost-modal')?.remove();
+    appAlert(`${n}件戻しました（牛 ${O.cows.length}頭・子牛 ${O.calves.length}頭・分娩記録 ${O.calvingRecords.length}件・授精簿 ${O.insemBookRecords.length}行）`);
+  } finally { _bulkBusy = false; }
+}
+function _ibTombOf() { const TB = _ibTombLoad(); return r => { try { return !!_ibTombOK(TB, r, _ibRowKey(r)); } catch (e) { return false; } }; }
 function runLostRecover() {
   const L = _lostData || [];
   const pick = [...document.querySelectorAll('#lost-modal .lost-c')].filter(c => c.checked).map(c => L[+c.dataset.i]).filter(Boolean);
@@ -19477,6 +19694,10 @@ function runLostRecover() {
         c.events = c.events || []; (d.ev || []).forEach(e => { if (!c.events.some(y => y.type === 'calving' && y.date === e.date)) c.events.push(JSON.parse(JSON.stringify(e))); });
         c._mt = now;
       }
+    } else if (x.kind === 'cowGone') {
+      /* ★ 版0476：消えた牛をまるごと戻す。中身はバックアップのそのまま（記録・タグ・牛舎も一緒に戻る） */
+      if (!cows.some(o => o.id === x.id)) { const o = JSON.parse(JSON.stringify(x.data)); o._mt = now; cows.push(o);
+        if (typeof farmTargets !== 'undefined' && farmTargets && Array.isArray(farmTargets._deletedCows)) farmTargets._deletedCows = farmTargets._deletedCows.filter(i => i !== x.id); }   // 「削除した牛」の印も外す（残すと同期でまた消えるため）
     } else if (x.kind === 'calf') {
       if (!calves.some(o => o.id === x.id)) { const o = JSON.parse(JSON.stringify(x.data)); o._mt = now; calves.push(o); }
     } else if (x.kind === 'calvRec') {
@@ -20345,6 +20566,15 @@ function reconcileCow(c) {
     });
   }
   if (_closeReheat(c)) changed = true;
+  /* ★ 版0483：プログラムを始めた記録があり、その続きの予定も残っているのに「空胎」「新鮮分娩」になっている牛は「プログラム中」に戻す。
+     そのあとに授精・移植・妊鑑・分娩・流産・見送りの記録がある牛、妊娠中の牛、先の日付で組んだだけの牛は変えない */
+  if (c.status === 'open' || c.status === 'fresh') {
+    const ps = evs.filter(e => e && !e._retired && ['cidr_ai_start', 'et_recipient'].includes(e.type) && e.date <= today()).map(e => e.date).sort().pop();
+    if (ps && diffDays(today(), ps) <= 30
+        && !evs.some(e => e && e.date >= ps && ['ai_done', 'et_done', 'estrus_ai', 'preg_positive', 'calving', 'abortion', 'miscarriage', 'et_skip'].includes(e.type))
+        && !evs.some(e => e && e.date > ps && e.type === 'preg_negative')
+        && tasks.some(t => t && t.cowId === c.id && !t.done && t.date >= ps && !t.holdCidr && /CIDR|PG|E2|GnRH|人工授精|胚移植|ゲストロン|発情予定/.test(String(t.action || '')))) { c.status = 'program'; changed = true; }
+  }
   /* ★ 2026/12/14：「移植見送り」を記録したあと、新しいプログラムも授精・移植もしていないのに「プログラム中」のままの牛は、空胎に戻す（r39） */
   if (c.status === 'program') {
     const lastSkip = evs.filter(e => e && e.type === 'et_skip').map(e => e.date).sort().pop();
@@ -20406,7 +20636,6 @@ function reconcileCow(c) {
   }
   // 妊娠中の牛の「分娩予定」「産室移動」の予定が、今の分娩予定日とずれていたら合わせる（前の受胎で作った古い予定が残っていた対策）
   if (c.status === 'pregnant' && c.dueDate) {
-    const mvDate = addDays(c.dueDate, c.twin ? -20 : -10);
     const dues = tasks.filter(t => t.cowId === c.id && !t.done && t.action === '分娩予定');
     if (dues.length) {
       if (dues[0].date !== c.dueDate) { dues[0].date = c.dueDate; dues[0].detail = `分娩予定日: ${fmtDate(c.dueDate)}`; changed = true; }
@@ -20414,7 +20643,11 @@ function reconcileCow(c) {
     }
     const mvs = tasks.filter(t => t.cowId === c.id && !t.done && t.action === '🏠 産室移動');
     if (mvs.length) {
-      if (mvs[0].date !== mvDate) { mvs[0].date = mvDate; mvs[0].detail = `分娩予定日（${fmtDate(c.dueDate)}）の${c.twin ? '20' : '10'}日前`; changed = true; }
+      /* ★ 版0484：手で日付を変えた産室移動（産室が空くまで待つなど）を、開くたびに「10日前」へ戻していた。
+         中に書いてある分娩予定日が今と同じなら日付はさわらない。分娩予定日そのものが変わったときだけ合わせ直す。日数は牧場の設定に合わせる */
+      const md = String(mvs[0].detail || '').match(/分娩予定日（(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})）/), mdDue = md ? `${md[1]}-${md[2].padStart(2, '0')}-${md[3].padStart(2, '0')}` : '';
+      const mvN = _sanDays() + (c.twin ? 10 : 0), mvDate = addDays(c.dueDate, -mvN);
+      if (mvs[0].date !== mvDate && mdDue !== c.dueDate) { mvs[0].date = mvDate; mvs[0].detail = `分娩予定日（${fmtDate(c.dueDate)}）の${mvN}日前`; changed = true; }
       if (mvs.length > 1) { const keep = mvs[0]; tasks = tasks.filter(t => !(t.cowId === c.id && !t.done && t.action === '🏠 産室移動' && t !== keep)); changed = true; }
     }
   }
@@ -20714,6 +20947,22 @@ function fixObaraDataOnce() {
   // ★ 版0417：あかり（b67）は8/23のAIのあと、2か月ほど前に流産（本人から。正確な日は不明なので 10/23 とする）
   const ak = cows.find(x => x.id === 'b67');
   if (ak && ak.status === 'pregnant' && ak.dueDate === '2027-06-04' && !(ak.events || []).some(e => /abortion|miscarriage/.test(e.type) && e.date > '2026-08-23') && !miscarriageRecords.some(r => r.cowId === 'b67' && r.date > '2026-08-23')) { _loseCore(ak, '2026-10-23', { memo: '日付はだいたい（12/23に「2か月くらい前」として記録）' }); ch = true; }
+  /* ★ 版0483：上で流産を入れたあと、2026/12/26の事故で牛の側の記録だけが古く戻り、流産の一覧には残っているのに「妊娠中・予定日2027/6/4」になっていた。
+     流産の記録を牛に戻し、前の妊娠の分娩予定・産室移動だけを消す。今のプログラム（12/24〜）の予定にはさわらない（_loseCore は予定を全部消すので使わない） */
+  if (ak && ak.status === 'pregnant' && ak.dueDate === '2027-06-04' && !(ak.events || []).some(e => /abortion|miscarriage/.test(e.type) && e.date > '2026-08-23')) {
+    const mr = miscarriageRecords.find(r => r.cowId === 'b67' && r.date > '2026-08-23' && r.date < '2026-12-24');
+    if (mr) {
+      ak.events.push({ type: 'abortion', date: mr.date, memo: mr.memo || '流産', cause: mr.cause || '不明' });
+      ak.events.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+      ak.status = 'open'; ak.dueDate = null; ak.twin = false; delete ak.dueManual; ak._mt = Date.now(); _abRiskCache = null;
+      tasks = tasks.filter(t => !(t.cowId === 'b67' && !t.done && (t.action === '分娩予定' || t.action === '🏠 産室移動') && t.date > '2027-05-01' && t.date < '2027-06-10'));
+      ch = true;
+    }
+  }
+  /* ★ 版0483：12/26の復元で二重になった新鮮胚 26K22B1-1・-2 の行（どちらも在庫0）。中身がまったく同じ行がもう1つあるときだけ、戻した方を消す */
+  ['xbvf2egq8no', '6zbojcub5gd'].forEach(id => { const x = embryoInventory.find(e => e.id === id); if (!x || Number(x.stock)) return;
+    const sg = e => [e.lot, e.stage, e.type, e.stock, JSON.stringify(e.history || [])].join('|');
+    if (embryoInventory.some(e => e !== x && sg(e) === sg(x))) { embryoInventory = embryoInventory.filter(e => e !== x); ch = true; } });
   const sm = semenInventory.find(x => x.id === '9vtyvotezbo');
   if (sm && Array.isArray(sm.history)) [['b54', '2025-02-01'], ['b49', '2025-02-02']].forEach(([id, dt]) => { const i = sm.history.findIndex(h => h.type === 'use' && h.cowId === id && h.date === dt); if (i < 0) return; sm.stock = (Number(sm.stock) || 0) + (sm.history[i].count || 1); sm.history.splice(i, 1); sm._mt = Date.now(); ch = true; });
   const sk = cows.find(x => x.id === 'b49'); if (sk && (sk.events || []).some(e => e.type === 'ai_done' && e.date === '2025-02-03')) { const n0 = sk.events.length; sk.events = sk.events.filter(e => !(e.type === 'ai_done' && e.date === '2025-02-02' && /福栄豊/.test(e.memo || ''))); if (sk.events.length !== n0) { sk._mt = Date.now(); ch = true; } }
@@ -22386,7 +22635,12 @@ async function submitQuickReg() {
             setTimeout(() => { try { showToast(`${cowId} ${cowDisplayName(cowId) || ''} は妊娠中でした。流産（時期不明）として記録し、分娩予定・産室移動の予定を消しました`); } catch (e) {} }, 700);
           }
         }
-        const lastInsem = evs[0];
+        let lastInsem = evs[0];
+        /* ★ 版0486：牛の記録から抜けていても、授精簿に新しい授精・移植があればそれで警告する */
+        if (!isRecentDonorRelated) { const b = (insemBookRecords || []).filter(r => r && r.t === cowId && r.d && r.d < date && !r.donorAI && r.pregResult !== 'negative' && r.m !== '-').sort((x, y) => y.d.localeCompare(x.d))[0];
+          if (b && (!lastInsem || b.d > lastInsem.date)) lastInsem = { type: b.insemType === 'et' ? 'et_done' : 'ai_done', date: b.d }; }
+        { const pr = pregRisk(cowId, date); if (pr && pr.kind === 'snap' && !(await appConfirm(`⚠ 妊娠しているかもしれません\n\n${cowDisplayName(cowId)}（${cowId}）\n${pgRiskText(pr)}。\n\n受胎していると、PGで流産します。先に妊娠鑑定をしてください。\n\nそれでもこのまま登録しますか？`))) return; }
+        if (isRecentDonorRelated) { const pr = pregRisk(cowId, date); if (pr && pr.kind === 'wait') lastInsem = { type: pr.et ? 'et_done' : 'ai_done', date: pr.date }; }   // 採卵のあとPGを打たなかったドナー
         if (lastInsem && lastInsem.date < date) {
           // 前回授精のあとに妊娠鑑定の結果が記録されているか
           /* ★ 版0454：前は「授精日より後の結果」なら何でも済んだことにしていたので、前の授精に付けた陰性で警告が出なくなっていた
@@ -24831,10 +25085,8 @@ function openInsemEventEdit(cowId, evIdx) {
   document.getElementById('insem-edit-memo').value = ev.memo || '';
   // 現在の妊鑑状態を読み込む
   const isET = ev.type === 'et_done';
-  const pregEv = (cow.events||[]).find(e =>
-    (e.type==='preg_positive'||e.type==='preg_negative') &&
-    e.date >= ev.date
-  );
+  const pregEv = pregOfInsem(cow, ev.date);
+  _insemEditOrig = { cow: cowId, date: ev.date, res: pregEv ? (pregEv.type === 'preg_positive' ? 'positive' : 'negative') : 'pending' };
   setInsemEditPreg(pregEv ? (pregEv.type==='preg_positive'?'positive':'negative') : 'pending');
   setInsemEditMode('fix');
   openModal('modal-insem-edit');
@@ -24859,9 +25111,8 @@ function openInsemEdit(cowId, taskId) {
   // taskIdをdatasetに保存
   document.getElementById('insem-edit-cowid').dataset.taskId = taskId;
   // 現在の妊鑑状態を読み込む
-  const pregEvT = (cow.events||[]).find(e =>
-    (e.type==='preg_positive'||e.type==='preg_negative') && e.date >= task.date
-  );
+  const pregEvT = pregOfInsem(cow, task.date);
+  _insemEditOrig = { cow: cowId, date: task.date, res: pregEvT ? (pregEvT.type === 'preg_positive' ? 'positive' : 'negative') : 'pending' };
   setInsemEditPreg(pregEvT ? (pregEvT.type==='preg_positive'?'positive':'negative') : 'pending');
   setInsemEditMode('fix');
   openModal('modal-insem-edit');
@@ -24900,6 +25151,36 @@ function setInsemEditMode(mode) {
   }
 }
 
+/* ★ 版0481：「AI/ET記録を編集」で保存したときの妊鑑の結果。
+   前は、メモや日付を直しただけでも、その牛の妊鑑の記録を全部消して、画面に出ていた結果を今日の日付で付け直していた
+   （前の授精の陰性が出ていると、妊鑑待ちの牛が空胎になり、妊鑑の予定も消えた）。
+   結果を変えていなければ妊鑑にはさわらない。変えたときは、この授精の分だけを、ふつうの妊鑑の入力と同じ処理で付け直す */
+let _insemEditOrig = null;
+function _applyInsemEditPreg(cow, newDate, isFix) {
+  const O = _insemEditOrig && _insemEditOrig.cow === cow.id ? _insemEditOrig : { date: newDate, res: 'pending' };
+  const res = document.getElementById('insem-edit-preg')?.value || 'pending', old = O.date;
+  if (isFix && old && old !== newDate) {   // 授精の日を直した：この授精の結果・予定の「どの授精か」も一緒に直す
+    (cow.events || []).forEach(e => { if (['preg_positive', 'preg_negative'].includes(e.type) && e.insemDate === old) e.insemDate = newDate; });
+    tasks.forEach(t => { if (t.cowId === cow.id && t.insemDate === old) { t.insemDate = newDate; t._mt = Date.now(); } });
+  }
+  if (res === O.res) return;
+  const at = newDate, nx = _nextInsemDate(cow, at), past = _pregIsPast(cow, at);
+  cow.events = (cow.events || []).filter(e => !pregFits(e, at, nx));
+  if (res === 'pending') {
+    setBookPregResult(cow.id, at, null);
+    if (!past) {
+      if (cow.status === 'pregnant') cow.status = 'open';
+      cow.dueDate = null; cow.twin = false; delete cow.dueManual;
+      tasks = tasks.filter(t => !(t.cowId === cow.id && !t.done && (t.action === '分娩予定' || t.action === '🏠 産室移動')));
+      try { reopenWrongPregTasks(); repairMissingPregTasks(); } catch (e) {}
+    }
+    return;
+  }
+  const pos = res === 'positive';
+  cow.events.push({ type: pos ? 'preg_positive' : 'preg_negative', date: today(), memo: '', insemDate: at });
+  setBookPregResult(cow.id, at, res);
+  _pregApplyResult(cow, at, pos, false, today(), res, null);
+}
 function saveInsemEdit() {
   const cowId  = document.getElementById('insem-edit-cowid').value;
   const taskId = document.getElementById('insem-edit-cowid').dataset.taskId;
@@ -24943,25 +25224,7 @@ function saveInsemEdit() {
           });
         }
       }
-      // 妊鑑結果を適用
-      const newPregT = document.getElementById('insem-edit-preg')?.value || 'pending';
-      const todayStrT = today();
-      cow.events = cow.events.filter(e => e.type!=='preg_positive' && e.type!=='preg_negative');
-      if (newPregT === 'positive') {
-        cow.status = 'pregnant';
-        cow.events.push({type:'preg_positive', date:todayStrT, memo:''});
-        const isEtT = ['et_done','estrus_et'].includes(cow.events[evIdx]?.type);
-        const dueT = addDays(newDate, isEtT ? 278 : 285);
-        cow.dueDate = dueT;
-        tasks = tasks.filter(t=>!(t.cowId===cowId&&t.action==='🏠 産室移動'));
-        tasks.push({id:Math.random().toString(36).slice(2),cowId,date:addDays(dueT,-_sanDays()),action:'🏠 産室移動',detail:`分娩予定日（${fmtDate(dueT)}）の${_sanDays()}日前`,color:'#a78bfa',priority:'high',done:false,timeOfDay:''});
-        tasks = tasks.filter(t=>!(t.cowId===cowId&&!t.done&&t.action.includes('妊娠鑑定')));
-      } else if (newPregT === 'negative') {
-        cow.status = 'open';
-        cow.events.push({type:'preg_negative', date:todayStrT, memo:''});
-        cow.dueDate = null;
-        tasks = tasks.filter(t=>!(t.cowId===cowId&&!t.done&&t.action.includes('妊娠鑑定')));
-      }
+      _applyInsemEditPreg(cow, newDate, true);
     }
     save();
     closeModal('modal-insem-edit');
@@ -25002,7 +25265,7 @@ function saveInsemEdit() {
       id: Math.random().toString(36).slice(2), cowId, date: addDays(newDate, pregDays),
       action: isEt ? '🔬 妊娠鑑定（ET後）' : '🔬 妊娠鑑定（AI後）',
       detail: `${isEt?'ET':'AI'}実施日（${fmtDate(newDate)}）から${pregDays}日後`,
-      color: '#06b6d4', priority: 'normal', done: false, timeOfDay: '',
+      color: '#06b6d4', priority: 'normal', done: false, timeOfDay: '', insemDate: newDate,
     });
 
     // 妊娠中なら分娩予定日も再計算
@@ -25043,7 +25306,7 @@ function saveInsemEdit() {
       id: Math.random().toString(36).slice(2), cowId, date: addDays(newDate, pregDays),
       action: isEt ? '🔬 妊娠鑑定（ET後）' : '🔬 妊娠鑑定（AI後）',
       detail: `再授精（${isEt?'ET':'AI'}）実施日（${fmtDate(newDate)}）から${pregDays}日後`,
-      color: '#06b6d4', priority: 'normal', done: false, timeOfDay: '',
+      color: '#06b6d4', priority: 'normal', done: false, timeOfDay: '', insemDate: newDate,
     });
 
     // 精液在庫から1本追加消費（在庫あれば）
@@ -25062,40 +25325,11 @@ function saveInsemEdit() {
     if (cow.status !== 'pregnant') cow.status = 'program';
   }
 
-  // ── 妊鑑結果・メモを共通で適用 ──────────────────────────
-  const newPreg = document.getElementById('insem-edit-preg')?.value || 'pending';
-  const todayStr = today();
-  const isEtFinal = ['et_done','estrus_et'].includes(cow.events?.[evIdx]?.type);
+  // ── 妊鑑結果・メモを共通で適用（★ 版0481：変えたときだけ、この授精の分だけ）──
+  _applyInsemEditPreg(cow, newDate, mode === 'fix');
 
-  // 既存のpreg_positive/negativeを一旦削除（この授精より後のもの）
-  cow.events = (cow.events||[]).filter(e =>
-    e.type !== 'preg_positive' && e.type !== 'preg_negative'
-  );
-
-  if (newPreg === 'positive') {
-    cow.status = 'pregnant';
-    cow.events.push({type:'preg_positive', date:todayStr, memo:''});
-    const dueDate = addDays(newDate, isEtFinal ? 278 : 285);
-    cow.dueDate = dueDate;
-    tasks = tasks.filter(t=>!(t.cowId===cowId&&t.action==='🏠 産室移動'));
-    tasks.push({
-      id:Math.random().toString(36).slice(2), cowId,
-      date:addDays(dueDate,-_sanDays()), action:'🏠 産室移動',
-      detail:`分娩予定日（${fmtDate(dueDate)}）の${_sanDays()}日前`,
-      color:'#a78bfa', priority:'high', done:false, timeOfDay:'',
-    });
-    tasks = tasks.filter(t=>!(t.cowId===cowId&&!t.done&&t.action.includes('妊娠鑑定')));
-  } else if (newPreg === 'negative') {
-    cow.status = 'open';
-    cow.events.push({type:'preg_negative', date:todayStr, memo:''});
-    cow.dueDate = null;
-    tasks = tasks.filter(t=>!(t.cowId===cowId&&!t.done&&t.action.includes('妊娠鑑定')));
-  }
-
-  // メモを最新に更新（evIdxがあれば）
-  if (evIdx >= 0 && cow.events?.[evIdx] && newMemo) {
-    cow.events[evIdx].memo = newMemo;
-  }
+  // ★ 版0481：前はここで保存していなかった。メモも、妊鑑を消したあとの番号で書いていたので、別の記録に入ることがあった
+  save();
   closeModal('modal-insem-edit');
   renderAll();
   renderSemen();
@@ -25211,7 +25445,7 @@ function renderKyoreikaiAlert() {
         .sort((a,b) => (b.date||'').localeCompare(a.date||''))[0];
       if (insem) {
         const hasRes = (c.events||[]).some(e =>
-          ['preg_positive','preg_negative','abortion','calving'].includes(e.type) && e.date >= insem.date);
+          (['abortion','calving'].includes(e.type) && e.date >= insem.date) || pregFits(e, insem.date, ''));
         if (!hasRes) return false;
       }
       if (c.calvingDate) {
@@ -26888,7 +27122,7 @@ function embryoResultIndex(){
         // 同じ日の移植（2卵移植など）は「次の授精」ではないので、日付が進んだ記録だけを次とみなす
         const next = recs.slice(i+1).find(x => x.date > rec.date);
         const pe = evts.filter(e => (e.type==='preg_positive'||e.type==='preg_negative')
-          && e.date >= rec.date && (!next || e.date < next.date)).pop();
+          && (e.insemDate ? e.insemDate === rec.date : (e.date >= rec.date && (!next || e.date < next.date)))).pop();
         if (pe) result = pe.type==='preg_positive' ? 'pos' : 'neg';
         else if (next) result = 'neg';           // 次の授精があれば不受胎
         else if (cow && (cow.status==='pregnant' || (cow.calvingDate && cow.calvingDate >= rec.date))) result = 'pos';
@@ -35075,8 +35309,14 @@ function _zsMatch(L) {
   return { have, fix };
 }
 function _zsN(s) { return String(s == null ? '' : s).normalize('NFKC').trim(); }
-function _zsDate(v) {
+/* ★ 版0487：ありえない日付（0000/00/00・13月・32日など）は日付にしない。
+   （宮前さん：一覧の空欄「0000/00/00」を授精日として読み、授精していない33頭が「妊鑑待ち」になっていた） */
+function _zsRealDate(d) { const m = String(d || '').match(/^(\d{4})-(\d{2})-(\d{2})$/); if (!m || +m[1] < 1980 || +m[1] > 2100) return ''; const t = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])); return t.getUTCMonth() + 1 === +m[2] && t.getUTCDate() === +m[3] ? d : ''; }
+function _zsBlankDate(v) { const s = _zsN(v).replace(/\s/g, ''); return !s || /^[0\/.\-年月日:]+$/.test(s) || /^[-ー―—－]+$/.test(s); }   // 空欄の書き方（空・0000/00/00・－）
+function _zsDate(v) { return _zsRealDate(_zsDate0(v)); }
+function _zsDate0(v) {
   let s = _zsN(v); if (!s) return '';
+  { const y = s.match(/^(\d{4})(\d{2})(\d{2})$/); if (y) return `${y[1]}-${y[2]}-${y[3]}`; }
   const p2 = n => String(n).padStart(2, '0');
   let m = s.match(/^(令和|平成|昭和|R|H|S)\s*(\d+|元)\s*[.\/年\-]\s*(\d+)\s*[.\/月\-]\s*(\d+)/i);
   if (m) { const e = m[1].toUpperCase(); const base = (e === '令和' || e === 'R') ? 2018 : (e === '平成' || e === 'H') ? 1988 : 1925; return `${base + (m[2] === '元' ? 1 : +m[2])}-${p2(m[3])}-${p2(m[4])}`; }
@@ -35382,6 +35622,7 @@ function _zsParse(rows) {
     const _pz = (v, n) => /^\d{1,5}$/.test(v) ? v.padStart(n, '0') : v;   // ★ 2026/11/30：Excelで数字になって前の0が消えた耳標（484→0484）
     L.push({ nid: n10, t5: _pz(g(r, 't5'), 5) || n10.slice(5, 10), t4: _pz(g(r, 't4'), 4) || n10.slice(5, 9), reg: g(r, 'reg'), dob: _zsDate(g(r, 'dob')), name: g(r, 'name'), sex: g(r, 'sex'), breedRaw: g(r, 'breed'),
       par: num(g(r, 'par')) || 0, kids: num(g(r, 'kids')), calv: _zsDate(g(r, 'calv')), dim: num(g(r, 'dim')), fca: num(g(r, 'fca')), ai: _zsDate(g(r, 'ai')), code: g(r, 'code').toUpperCase(),
+      badD: ['dob', 'calv', 'ai', 'due'].filter(k => !_zsBlankDate(g(r, k)) && !_zsDate(g(r, k))).map(k => [k, g(r, k)]),
       sire: g(r, 'sire'), ms: g(r, 'ms'), gs: g(r, 'gs'), dai: num(g(r, 'dai')), aic: num(g(r, 'aic')), open: num(g(r, 'open')), ci: num(g(r, 'ci')), cia: num(g(r, 'cia')), due: _zsDate(g(r, 'due')), fai: num(g(r, 'fai')), intro: _zsDate(g(r, 'intro')), dep: g(r, 'dep'), depTo: g(r, 'depTo') });
   });
   return L;
@@ -35409,6 +35650,7 @@ function _zsAuto(a) {
   const T = today();
   if (a.due && a.due < addDays(T, -30) && a.ai && (!a.calv || a.ai > a.calv)) return 'open';   // ★ 版0442：予定日を1か月以上すぎても分娩の記録がない牛は、妊娠中にしない
   if (a.due && a.due >= addDays(T, -30) && (!a.calv || a.due > a.calv)) return 'pregnant';   // ★ 分娩予定日が入っていれば妊娠中
+  if (!a.due && a.ai && (!a.calv || a.ai > a.calv) && diffDays(T, a.ai) > 315) return 'open';   // ★ 版0487：予定日の欄が無い表でも、授精から315日（予定日を1か月）すぎて分娩が無い牛は妊娠中にしない
   if (a.ai && (!a.calv || a.ai > a.calv)) return diffDays(T, a.ai) >= ZS.opt.pregDays ? 'pregnant' : 'waiting';
   if (a.par > 0 || a.calv) return 'open';
   return ZS.opt.heifer === 'calf' ? 'calf' : 'heifer';
@@ -35434,11 +35676,20 @@ function _zsStep1(err) {
     ${err ? `<div style="color:#f87171;font-size:12.5px;margin-top:8px;">${err}</div>` : ''}
     <div style="font-size:11px;color:#64748b;margin-top:10px;">データはこの牧場のツールにだけ入ります。ほかには送りません。</div>`;
 }
+/* ★ 版0488：日付のセルは、見た目の文字ではなく中の日付を読む。
+   （宮前さんの表は和暦の表示 [$-411]ge.m.d。読む部品がこの書式を文字にできず、生年月日・分娩日・授精日が全部空になっていた） */
+function _zsFixDates(X, sh) {
+  Object.keys(sh).forEach(k => { const c = sh[k]; if (k[0] === '!' || !c) return;
+    if (c.t === 'd' && c.v instanceof Date) { const d = c.v; c.t = 's'; c.v = c.w = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; return; }
+    if (c.t !== 'n' || !c.z || !X.SSF.is_date(String(c.z).replace(/\[\$[^\]]*\]/g, '')) || !(c.v >= 1)) return;
+    const p = X.SSF.parse_date_code(c.v, { date1904: false }); if (!p || !p.y) return;
+    c.t = 's'; c.v = c.w = `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; });
+}
 async function _zsFile(f) {
   if (!f) return;
   try {
     let rows;
-    if (/\.xlsx?$/i.test(f.name)) { const X = await _zsLoadXLSX(); const wb = X.read(await f.arrayBuffer(), { type: 'array' }); const sh = wb.Sheets[wb.SheetNames[0]]; rows = X.utils.sheet_to_json(sh, { header: 1, raw: false, defval: '' }); }
+    if (/\.xlsx?$/i.test(f.name)) { const X = await _zsLoadXLSX(); const wb = X.read(await f.arrayBuffer(), { type: 'array', cellNF: true }); const sh = wb.Sheets[wb.SheetNames[0]]; _zsFixDates(X, sh); rows = X.utils.sheet_to_json(sh, { header: 1, raw: false, defval: '' }); }
     else { const buf = await f.arrayBuffer(); let t = new TextDecoder('utf-8').decode(buf); if (/�/.test(t)) { try { t = new TextDecoder('shift_jis').decode(buf); } catch (e) {} } rows = _zsCsv(t); }
     _zsGo(rows);
   } catch (e) { _zsStep1('読めませんでした：' + e.message); }
@@ -35489,6 +35740,12 @@ function _zsStep2() {
       <select onchange="_zsSet('${a.nid}',this.value)" style="background:#0b1220;border:1px solid ${col};color:${col};border-radius:6px;padding:2px 4px;font-size:11.5px;">${Object.entries(_ZS_ST).map(([k, [l]]) => `<option value="${k}" ${k === s ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${sub}</div>${s === 'fix' && ZS.m.fix[a.nid] ? (() => { const f = ZS.m.fix[a.nid]; return `<div style="font-size:12px;color:#f9a8d4;margin-top:2px;">${E(f.c.earTagId || f.c.id)} の番号を直します：${E(f.old)} → ${E(a.nid)}${f.dob ? `<br>生年月日も直します：${E(fmtDate(f.c.dob))} → ${E(fmtDate(f.dob))}（母の分娩の記録と一覧に合わせる）` : ''}</div>`; })() : ''}</div>`; };
   const hv = L.filter(a => st(a) === 'have'), nw = L.filter(a => !['have', 'skip', 'fix'].includes(st(a))), fx = L.filter(a => st(a) === 'fix'), sk = L.filter(a => st(a) === 'skip');
+  /* ★ 版0487：日付が入っているのに読めない／授精後日数があるのに授精日が無い表は、入れさせない（入れると、受胎している牛が空胎になる） */
+  const bD = L.filter(a => (a.badD || []).length), noAi = L.filter(a => !(a.badD || []).length && ((a.dai > 0 && !a.ai) || (a.dim > 0 && !a.calv))), ngN = bD.length + noAi.length;
+  const JD = { dob: '生年月日', calv: '分娩日', ai: '授精日', due: '分娩予定日' };
+  const ngBox = ngN ? `<div style="background:#2a0f14;border:2px solid #ef4444;border-radius:10px;padding:10px;font-size:13px;line-height:1.7;margin-top:8px;color:#fecaca;"><b>🚫 日付が読めない牛が ${ngN}頭います。このままでは取り込めません</b><br>
+    このまま入れると、授精している牛が「空胎」になり、まちがってPGを打つおそれがあります。<br>${bD.slice(0, 5).map(a => `<b class="nui-mono">${E(a[ZS.opt.tag])}</b> ${a.badD.map(([k, v]) => `${JD[k]}「${E(v)}」`).join('・')}`).join('<br>')}${noAi.length ? `${bD.length ? '<br>' : ''}日数はあるのに日付が空：${noAi.slice(0, 5).map(a => `<b class="nui-mono">${E(a[ZS.opt.tag])}</b>`).join('、')}` : ''}<br>
+    <span style="color:#fca5a5;">「####」になっているときは、エクセルで日付の列の幅を広げてからコピーするか、ファイルをそのまま選んでください</span></div>` : '';
   const newN = nw.filter(a => !have.has(a.nid) && !haveC.has(a.nid)).length;
   const nm = _zsNames(L), tg = x => E(x.k === 'calf' ? (x.c.earTagId || '耳標なし') : x.c.id), nmBox = (nm.bad.length ? `<div style="background:#1a1508;border:1px solid #b45309;border-radius:10px;padding:9px 10px;font-size:12.5px;line-height:1.7;margin-top:8px;color:#fde68a;">⚠ 番号は同じなのに、生年月日か性別がちがう牛 ${nm.bad.length}頭（番号をもう一度見てください。名号は入れません）${nm.bad.map(x => `<div><b class="nui-mono">${tg(x)}</b> ${E(x.c.name || '')}　ツール ${E(fmtDate(x.c.dob))}${x.k === 'calf' ? E(x.c.sex || '') : ''}／一覧 ${E(fmtDate(x.a.dob))}${E(x.a.sex)}${x.a.name ? '（' + E(x.a.name) + '）' : ''}</div>`).join('')}</div>` : '')
     + (nm.fill.length ? `<details open style="background:#121c2b;border:1px solid #2a3a4a;border-radius:10px;padding:9px 10px;font-size:12.5px;line-height:1.8;margin-top:8px;"><summary style="cursor:pointer;font-weight:700;">📝 名前が空欄の牛に、名号を入れる ${nm.fill.length}頭</summary>${nm.fill.map(x => `<span style="display:inline-block;margin-right:12px;"><b class="nui-mono">${tg(x)}</b> → ${E(x.a.name)}</span>`).join('')}</details>` : '')
@@ -35501,16 +35758,17 @@ function _zsStep2() {
       <span style="font-size:11px;color:#94a3b8;">それより短い牛は「妊鑑待ち」にして、妊鑑のタスクを作ります</span><br>` : ''}
       産次0の雌 ${sel('heifer', [['cow', '親牛（未経産）にする'], ['calf', '子牛・育成にする']])}　雄 ${sel('male', [['calf', '子牛・肥育に入れる'], ['skip', '取り込まない']])}<br>
       子牛・育成・肥育の耳標 ${sel('ctag', [['blank', '空欄にしておく'], ['same', '上の番号を入れる']])}<br>
-      ${ex ? `もういる牛 ${ex}頭 ${sel('exist', [['skip', '何もしない'], ['add', '新しい分娩・授精の記録だけ足す']])}` : ''}</div>${warnBox}${nmBox}${sireBox}
+      ${ex ? `もういる牛 ${ex}頭 ${sel('exist', [['skip', '何もしない'], ['add', '新しい分娩・授精の記録だけ足す']])}` : ''}</div>${ngBox}${warnBox}${nmBox}${sireBox}
     <div style="font-size:11px;color:#94a3b8;margin:8px 0 2px;">状態は1頭ずつ直せます</div>
     ${fx.length ? `<div style="font-weight:700;margin-top:10px;color:#f9a8d4;">🔁 もういる牛の番号を直す ${fx.length}頭</div>${fx.map(row).join('')}` : ''}
     ${nw.length ? `<div style="font-weight:700;margin-top:12px;">${hv.length || ZS.opt.exist === 'skip' ? '＋ 新しく入れる' : '入れる・足す'} ${nw.length}頭</div>${nw.map(row).join('')}` : ''}
     ${sk.length ? `<div style="font-weight:700;margin-top:12px;color:#94a3b8;">取り込まない ${sk.length}頭</div>${sk.map(row).join('')}` : ''}
     ${hv.length ? `<details style="margin-top:12px;"><summary style="cursor:pointer;color:#94a3b8;">もう入っている牛 ${hv.length}頭（何もしません）</summary>${hv.map(row).join('')}</details>` : ''}
-    <button class="btn btn-primary" style="width:100%;margin-top:12px;" onclick="_zsApply()">✓ ${[newN ? `${newN}頭を新しく入れる` : '', nw.length - newN ? `${nw.length - newN}頭に記録を足す` : '', fx.length ? `${fx.length}頭の番号を直す` : '', nm.fill.length ? `${nm.fill.length}頭に名号を入れる` : ''].filter(Boolean).join('・') || '入れる牛はいません'}</button>
+    <button class="btn btn-primary" style="width:100%;margin-top:12px;${ngN ? 'display:none;' : ''}" onclick="_zsApply()">✓ ${[newN ? `${newN}頭を新しく入れる` : '', nw.length - newN ? `${nw.length - newN}頭に記録を足す` : '', fx.length ? `${fx.length}頭の番号を直す` : '', nm.fill.length ? `${nm.fill.length}頭に名号を入れる` : ''].filter(Boolean).join('・') || '入れる牛はいません'}</button>
     <div style="text-align:center;font-size:12px;color:#94a3b8;margin-top:8px;cursor:pointer;" onclick="_zsStep1()">‹ もどる</div>`;
 }
 async function _zsApply() {
+  if (ZS.list.some(a => (a.badD || []).length || (a.dai > 0 && !a.ai) || (a.dim > 0 && !a.calv))) return;   // ★ 版0487：日付が読めない表は入れない
   if (ZS.busy) return; ZS.busy = true; ZS.m = _zsMatch(ZS.list); try { armUndo('在籍の一覧を取り込みました'); } catch (e) {}   // 開いている間にほかの端末で入った分も見てから入れる。連打しても1回
   const T = today(), st = a => ZS.st[a.nid] || _zsAuto(a);
   const nidOfX = c => String(c.nationalId || '').replace(/\D/g, '');
@@ -35534,7 +35792,7 @@ async function _zsApply() {
     }
     if (s !== 'calf' && calves.some(c => nidOfX(c) === a.nid) && !cows.some(c => nidOfX(c) === a.nid)) return;   // もう子牛のほうにいる牛（振り分けた子）は、親牛にしない
     if (s === 'calf') {
-      if (calves.some(c => nidOfX(c) === a.nid)) return;
+      { const k = calves.find(c => nidOfX(c) === a.nid); if (k) { if (!k.dob && a.dob && /在籍牛一覧から/.test(k.memo || '')) { k.dob = a.dob; if (k.status === 'moved' && !(k.moves || []).length && _ageMonths(a.dob, T) < _rearMonths()) k.status = 'active'; k._mt = Date.now(); nAdd++; } return; } }   // ★ 版0487：空いている生年月日だけ埋める
       if (cows.some(c => nidOfX(c) === a.nid)) return;
       calves.push({ id: 'zs' + a.nid, _mt: Date.now(), earTagId: ZS.opt.ctag === 'blank' ? '' : tag, nationalId: a.nid, name: a.name, dob: a.dob, sex: _zsMale(a.sex) ? '雄' : '雌', breed, damId: '', sire: a.sire, maternalSire: a.ms, maternalGrandSire: a.gs,
         insemType: 'ai', embryoNo: '', donor: '', weight: '', castrated: _zsCastr(a.sex), memo: '在籍牛一覧から', status: _ageMonths(a.dob, T) < _rearMonths() ? 'active' : 'moved', moves: [], calvingRecordId: '' });
@@ -35546,6 +35804,20 @@ async function _zsApply() {
       if (a.calv && !old.events.some(e => e.type === 'calving' && e.date === a.calv)) { old.events.push({ type: 'calving', date: a.calv, memo: '在籍牛一覧から' }); nAdd++; }
       if (withAI && !old.events.some(e => ['ai_done', 'et_done'].includes(e.type) && e.date === a.ai)) { old.events.push({ type: 'ai_done', date: a.ai, donorAI: false, memo: `精液:${sireName} ／ 在籍牛一覧から` }); nAdd++; }
       if (withAI && !insemBookRecords.some(r => r.t === old.id && r.d === a.ai)) { insemBookRecords.push(ibRow(old.id)); nIb++; }
+      /* ★ 版0487：前の取り込みで日付が読めず空のままの牛（在籍牛一覧から入れた牛）は、空いているところだけ埋める。自分で入れた記録は変えない */
+      if (/在籍牛一覧から/.test(old.memo || '')) {
+        if (!old.dob && a.dob) { old.dob = a.dob; old.ageYears = Math.floor(diffDays(T, a.dob) / 365.25); }
+        if (!old.calvingDate && a.calv) old.calvingDate = a.calv;
+        if (!old.introDate && a.intro) old.introDate = a.intro;
+        const own = old.events.some(e => !/在籍牛一覧から/.test(e.memo || '') && ['ai_done', 'et_done', 'estrus_ai', 'preg_positive', 'preg_negative', 'calving', 'abortion', 'miscarriage', ...PROG_START_TYPES].includes(e.type));
+        if (withAI && !old.aiDate) old.aiDate = a.ai;
+        if (!own && preg && old.status === 'open' && (withAI || a.due)) {
+          if (withAI) old.events.push({ type: 'preg_positive', date: addDays(a.ai, 45) < T ? addDays(a.ai, 45) : T, insemDate: a.ai, memo: '在籍牛一覧から（妊娠中として入れた）' });
+          old.status = 'pregnant'; old.dueDate = a.due || addDays(a.ai, 285); tasks = tasks.filter(t => !(t.cowId === old.id && !t.done && t.insemDate === a.ai && /妊娠鑑定/.test(t.action || '')));
+          if (!tasks.some(t => t.cowId === old.id && !t.done && t.action === '分娩予定')) tasks.push({ id: 'zsd_' + old.id, cowId: old.id, date: old.dueDate, action: '分娩予定', detail: '分娩予定日', color: '#a78bfa', priority: 'high', done: false }); nAdd++;
+        }
+        old.importSnap = snap;
+      }
       if (!old.importSnap) old.importSnap = snap;
       old.events.sort((x, y) => x.date.localeCompare(y.date)); old._mt = Date.now();
       return;
@@ -36461,7 +36733,7 @@ function syncNonReturn() {
       tasks.push({ id: rid(), cowId: cow.id, date: d, action: '再発情確認', detail: `${isEt ? '移植' : 'AI'}（${fmtDate(ins.date)}）の${dd}日後${i ? '（2回目）' : ''} 発情が来ないか確認`, color: '#60a5fa', priority: 'mid', done: false, insemDate: ins.date });
     });
     // この授精のあとに、発情・陰性・流産があれば受胎ではない
-    const ended = ev.some(e => e.date > ins.date && ((['estrus', 'heat', 'estrus_et'].includes(e.type) && diffDays(e.date, ins.date) >= 5) || e.type === 'preg_negative' || e.type === 'abortion' || e.type === 'miscarriage'));
+    const ended = ev.some(e => e.date > ins.date && ((['estrus', 'heat', 'estrus_et'].includes(e.type) && diffDays(e.date, ins.date) >= 5) || (e.type === 'preg_negative' && (!e.insemDate || Math.abs(diffDays(e.insemDate, ins.date)) <= 3)) || e.type === 'abortion' || e.type === 'miscarriage'));
     if (ended) {
       const hd = ev.filter(e => e.date > ins.date && ['estrus', 'heat', 'estrus_et'].includes(e.type)).map(e => e.date).sort()[0];
       if (hd) tasks.forEach(t => { if (!t.done && !t._undoneAt && t.cowId === cow.id && /再発情確認/.test(t.action || '') && t.date > ins.date) { t.done = true; t.doneAt = new Date().toISOString(); t.autoClosed = '再発情が来たため'; } });
@@ -44486,12 +44758,67 @@ function _watchUnknownWriter(remote) {
 // テスト用（同期のまとめ方を確かめる）
 window.__syncT = { hash: _syncHash, invSign: h => _invSign(h), reconcile: (k, r, l) => _syncReconcile(k, r, l), setSynced: (k, v) => { _syncedStr[k] = v; }, setBase: (k, v) => { _syncBase[k] = _syncDigest(v, k); }, clearBase: k => { delete _syncBase[k]; delete _syncedStr[k]; } };
 function _syncPut(k, v) { window._syncWriting = true; try { _store.setItem(k, v); } finally { window._syncWriting = false; } }
+/* ★ 版0482：「消した印」は、合わせるときに絶対に減らさない（足し合わせるだけ。45日で片づく）。
+   前は、端末の保存が消えた画面が保存すると、クラウドの印まで「消した」と見て失っていた（2026/12/26）。
+   印が無くなると、消した予定が「消えそうな記録」と取りちがえられて戻ってくる（b75 のPG・E2、r12 の分娩予定など）。
+   消したものを戻したときは「R|」の印を残し、新しい方に従う。_since ＝ この決まりで印を集め始めた時刻 */
+function _marksUnion(rv, lv) {
+  const P = x => { try { const v = JSON.parse(x || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch (e) { return {}; } };
+  const A = P(rv), B = P(lv), o = {}, lim = Date.now() - 45 * 86400000;
+  [A, B].forEach(X => Object.keys(X).forEach(x => { const t = +X[x] || 0; if (x !== '_since' && t < lim) return; if (!(o[x] >= t)) o[x] = t; }));
+  Object.keys(o).forEach(x => { if (x.startsWith('R|')) { const y = x.slice(2); if (o[y] > o[x]) delete o[x]; else delete o[y]; } });
+  const c = {}; Object.keys(o).sort().forEach(x => { c[x] = o[x]; });
+  const same = Y => { const ks = Object.keys(Y); return ks.length === Object.keys(c).length && ks.every(x => Y[x] === c[x]); };
+  return rv && same(A) ? rv : lv && same(B) ? lv : JSON.stringify(c);
+}
+/* 最後にクラウドとそろえたのが、印を集め始めるより前の端末：手元にだけある古い記録は「もう消したもの」かもしれないので、クラウドの側を正とする
+   （手元で新しく足した・直した記録は、これまでどおり残る） */
+function _staleByMarks(rv) {
+  try { const s = +(JSON.parse(rv || '{}') || {})._since || 0, t = +localStorage.getItem('_lastSyncAt') || 0; return !s || !t || t < s; } catch (e) { return true; }
+}
+function _marksSince() {
+  try { const T = JSON.parse(_store.getItem('delMarks') || '{}') || {}; if (T._since) return; T._since = Date.now(); _syncPut('delMarks', JSON.stringify(T)); } catch (e) { console.error('marksSince', e); }
+}
 function _syncReconcile(k, rv, lv) {
+  if (k === 'delMarks') return _marksUnion(rv, lv);
   if (k === 'changeLog') { const r = _syncHistUnion(rv, lv); return r == null ? r : _histCapStr(r); }
   let m = _syncReconcile0(k, rv, lv);
   try { if (k === 'tasks' || k === 'cows') m = _syncKeepChecks(k, rv, lv, m); } catch (e) { console.error(e); }
-  try { m = _syncNoSilentLoss(k, lv, m); } catch (e) { console.error('noSilentLoss', e); }
+  try { if (!_staleNow) m = _syncNoSilentLoss(k, lv, m); } catch (e) { console.error('noSilentLoss', e); }
+  try { m = _syncBulkGuard(k, rv, lv, m); } catch (e) { console.error('bulkGuard', e); }
   return m;
+}
+/* ★ 版0479：クラウドか手元のどちらかにある記録が、「消した印」なしに一度に5件以上（または全部）消えるときは、消さずに全部残す。
+   前の守りは「ここ10日の記録だけ残す」だったので、しばらく触っていない牛や古い分娩記録が守られていなかった */
+const _BULK_KEYS = ['cows', 'calves', 'calvingRecords', 'retiredCows', 'tasks', 'miscarriageRecords', 'transferBook', 'collectionRecordsNew', 'semenInventory', 'embryoInventory', 'insemBookRecords'];   // 消した印が付くもの
+const _BULK_HALF = ['fatteningRecords', 'collectionRecords', 'etRecords', 'fattenDeaths', 'donorAIRecords', 'externalUseRecords', 'otherFarms'];   // 印が付かないもの：半分より多く減るときだけ
+/* ★ 版0480：消した印は45日で片づく。長く開いていなかった端末には「もう消した記録」が残っていて、印も無いので、
+   上の守りが「消えそうな記録」と取りちがえて戻してしまう。最後にクラウドとそろえてから30日を過ぎた端末（または分からない端末）では、
+   手元にだけある記録は守らず、クラウドの側の記録だけを守る */
+const _syncStale = (() => { try { const t = +localStorage.getItem('_lastSyncAt') || 0; return !t || Date.now() - t > 30 * 86400000; } catch (e) { return true; } })();
+let _staleNow = _syncStale;
+function _syncTouch() { try { localStorage.setItem('_lastSyncAt', String(Date.now())); } catch (e) {} }
+function _syncBulkGuard(k, rv, lv, m) {
+  const A = _BULK_KEYS.includes(k), B = _BULK_HALF.includes(k);
+  if ((!A && !B) || m == null) return m;
+  const P = x => { try { const v = JSON.parse(x || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+  const Rm = P(rv), Lm = P(lv), M = P(m), big = Math.max(Rm.length, Lm.length);
+  let T = {}; try { T = JSON.parse(_store.getItem('delMarks') || '{}') || {}; } catch (e) {}
+  let TB = null; if (k === 'insemBookRecords') { try { TB = _ibTombLoad(); } catch (e) {} }
+  const bk = r => r && typeof r === 'object' ? `${r.d}|${String(r.t || '').toLowerCase()}|${r.s}|${r._seq || ''}` : '';
+  const have = new Set(M.map(_syncItemKey)), haveB = new Set(k === 'insemBookRecords' ? M.map(bk) : []), lost = [];
+  (_staleNow ? [Rm] : [Lm, Rm]).forEach(X => X.forEach(x => {
+    const key = _syncItemKey(x); if (have.has(key)) return;
+    if (k === 'insemBookRecords' && haveB.has(bk(x))) return;
+    if (T[k + '|' + key]) return;
+    if (TB) { try { if (_ibTombOK(TB, x, key)) return; } catch (e) {} }
+    have.add(key); lost.push(x);
+  }));
+  if (!lost.length) return m;
+  const rk = new Set(Rm.map(_syncItemKey)), drop = Lm.filter(x => !rk.has(_syncItemKey(x))).length;   // クラウドの側で減っていた数。大量に減っていたら、残りが1〜4件でも全部守る
+  if (B ? lost.length <= big * 0.5 : (lost.length < 5 && drop < 5 && M.length)) return m;
+  _syncLostLog({ k, step: 'bulk', kept: lost.length, ids: lost.slice(0, 8).map(_syncItemKey) });
+  return JSON.stringify(M.concat(lost));
 }
 // 変更履歴は、どちらかにあるものは全部残す（古いものは _histCapStr で片づける）
 function _syncHistUnion(rv, lv) {
@@ -44646,7 +44973,7 @@ function _syncAfterLocalChange() {
 }
 // ★ 2026/11/15：古い版の画面を開いたままの端末があると、その端末が古い記録で上書き・削除してしまうことがある。
 //   クラウドに「いちばん新しい版の番号」を置き、それより古い版の画面は自動で開き直す（10分に1回まで）
-const APP_BUILD = '2026120475';
+const APP_BUILD = '2026120488';
 window.APP_BUILD = APP_BUILD;   // 同期のようすの画面などで使う
 window._syncBaseOf = k => _syncBase[k];
 function _checkAppBuild(remote, dbRef) {
@@ -44697,6 +45024,7 @@ function initFirebaseSync() {
     if (_checkAppBuild(remote, dbRef) && document.getElementById('build-banner') == null) return;   // 古い版 → 開き直す
     let needPush = false;
     if (remote) {
+      if (!_staleNow) { const dm = remote.delMarks; _staleNow = _staleByMarks(typeof dm === 'string' ? dm : JSON.stringify(dm || {})); }
       Object.keys(remote).sort((a, b) => { const r = x => x === 'delMarks' ? 0 : x === 'insemBookDelLog' ? 1 : 2; return r(a) - r(b); }).forEach(k => {
         const rv = typeof remote[k] === 'string' ? remote[k] : JSON.stringify(remote[k]);
         if (!SYNC_KEYS.includes(k)) { _store.setItem(k, rv); return; }   // _base など同期の対象外はそのまま
@@ -44710,6 +45038,7 @@ function initFirebaseSync() {
     }
     if (window._fbOnline === false) window._fbOnline = true;
     setSyncStatus('synced');
+    try { localStorage.setItem(_ALIVE_KEY, '1'); window._aliveSet = localStorage.getItem(_ALIVE_KEY) === '1'; } catch (e) {}
     // ★ initApp()内のsave()がFirebaseに送れるよう、先に_firebaseReadyをtrueにする
     _firebaseReady = true;
     if (startedOffline) _syncAfterLocalChange();   // 端末のデータで先に開いていた → まとめた結果で描き直す
@@ -44717,12 +45046,16 @@ function initFirebaseSync() {
     else if (typeof loadData === 'function') { loadData(); renderAll(); }
     // 手元にしかない記録（電波がない間に入れた分など）を送る
     setTimeout(() => { if (typeof saveToFirebase === 'function') saveToFirebase(); }, needPush ? 300 : 500);
+    _marksSince();
+    _staleNow = false; _syncTouch(); setInterval(() => { if (window._fbOnline !== false && !window._tabStopped && !_storeWiped()) _syncTouch(); }, 10 * 60000);
+    setTimeout(() => { try { askGhostTasks(); } catch (e) { console.error('ghostTasks', e); } }, 2500);
     // 自動日次バックアップ（1日1回）
     setTimeout(() => { runDailyBackup(dbRef); }, 3000);
 
     // リアルタイムリスナー：ほかの端末の変更を、手元のまだ送っていない変更とまとめて取り込む（無視しない）
     dbRef.on('value', snapshot => {
       if (window._tabStopped) return;   // 止めた画面は、端末の中身を書きかえない（動いている画面がやる）
+      if (_storeWiped()) { _wipeStop(); return; }
       const remote = snapshot.val();
       if (!remote) return;
       if (_checkAppBuild(remote, dbRef) && document.getElementById('build-banner') == null) return;
@@ -44746,8 +45079,20 @@ function initFirebaseSync() {
   }).catch(() => { setSyncStatus('error'); _firebaseReady = true; });
 }
 
+/* ★ 版0479：開いている間に、この端末の保存（localStorage）がまるごと消されることがある（ブラウザの掃除・サイトデータの削除など）。
+   そのまま保存すると「全部消した」と見えて、クラウドの記録まで消していた（2026/12/26 の牛31頭・分娩記録88件）。
+   開いたときに印を置き、印が無くなっていたら、何も書かずに開き直してクラウドから読み直す */
+const _ALIVE_KEY = '_storeAlive';
+function _storeWiped() { if (!window._aliveSet) return false; try { return localStorage.getItem(_ALIVE_KEY) !== '1'; } catch (e) { return false; } }
+function _wipeStop() {
+  if (window._wipeDone) return; window._wipeDone = true;
+  clearTimeout(syncTimer); _tabStop('tab');
+  let last = 0; try { last = +sessionStorage.getItem('_wipeAt') || 0; sessionStorage.setItem('_wipeAt', String(Date.now())); } catch (e) {}
+  if (Date.now() - last > 60000) location.reload();
+}
 function saveToFirebase() {
   if (!dbRef || !currentUser) return;
+  if (_storeWiped()) { _wipeStop(); return; }
   if (window._tabStopped) { _tabShowStop(); return; }
   isSyncing = true;
   _lastSaveTime = Date.now();
@@ -44756,6 +45101,7 @@ function saveToFirebase() {
   // デバウンス200ms：連続保存時は最後の1回だけ送信
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
+    if (_storeWiped()) { _wipeStop(); return; }
     const changedKeys = SYNC_KEYS.filter(k => { const v = _store.getItem(k); return v !== null && v !== _syncedStr[k]; });
     if (!changedKeys.length) { setSyncStatus('synced'); isSyncing = false; return; }
     // ★ 2026/11/21b：どの端末（どの版）が書いたかの印。印なしで中身が変わったら「古い版の画面が書いた」とわかる
@@ -44774,7 +45120,9 @@ function saveToFirebase() {
       dbRef.child(k).transaction(cur => {
         if (cur == null) return lv;
         const rv = typeof cur === 'string' ? cur : JSON.stringify(cur);
-        if (rv === _syncedStr[k] || rv === lv) return lv;
+        if (rv === lv) return lv;
+        if (k === 'delMarks') return _marksUnion(rv, lv);
+        if (rv === _syncedStr[k]) return _syncBulkGuard(k, rv, lv, lv);   // ★ 版0479：前はここだけ確かめずにそのまま書いていた
         return _syncReconcile(k, rv, lv);
       }, (err, committed, snap) => {
         if (err || !committed || !snap) { if (err) { console.error('Firebase update error:', k, err); failed = true; } done(); return; }
@@ -44802,6 +45150,7 @@ if (typeof save === 'function') {
   const _localSave = save;
   window.save = function() {
     if (window._tabStopped) { _tabShowStop(); return; }   // 止めた画面からは保存しない（端末の中身も変えない）
+    if (_storeWiped()) { _wipeStop(); return; }
     _localSave();
     saveToFirebase();
   };
@@ -45624,7 +45973,8 @@ html.nui #page-home #barn-board{margin-bottom:0 !important;}
     const doneN = tasks.filter(t => (t.done || t.pregResult) && t.date === T && _shown(t)).length;
     const cat = { preg: 0, ins: 0, other: 0 };
     pend.forEach(t => { const a = t.action || ''; if (/妊娠鑑定|妊鑑/.test(a)) cat.preg++; else if (/AI|授精|ET|移植|種付/.test(a)) cat.ins++; else cat.other++; });
-    const due = cows.filter(c => c.status === 'pregnant' && c.dueDate).sort((a, b) => a.dueDate.localeCompare(b.dueDate)).slice(0, 3);
+    const due = cows.filter(c => c.status === 'pregnant' && c.dueDate).sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+      .filter((c, i) => i < 3 || diffDays(c.dueDate, T) <= 3);   // ★ 版0485：早い3頭だけだと、お産が重なる日に隠れる牛がいた（12/27のr30など）。予定日を過ぎた牛と3日以内の牛は何頭でも全部出す
     const near = due.map(c => {
       const d = diffDays(c.dueDate, T);
       const [txt, col] = d < 0 ? ['予定日' + (-d) + '日超過', '#ef4444'] : d === 0 ? ['今日 ' + md(c.dueDate), '#f59e0b'] : ['あと' + d + '日 ' + md(c.dueDate), d <= 7 ? '#f59e0b' : '#94a3b8'];
@@ -45824,6 +46174,7 @@ html.nui #page-home #barn-board{margin-bottom:0 !important;}
     const slot = t.role === 'recipient' && String(t.action || '').startsWith('【受卵牛】') && !(t.etRecipients || []).length && cowOf(t.cowId) && (cowOf(t.cowId).role || '') !== 'recipient';   /* ★ 12/03：ドナーについている受卵牛用の枠。ドナー本人に打たないように */
     if (/産室移動|分娩予定|分娩前/.test(t.action || '') && !t.done && _cowNeglect(t.cowId)) sub = '⚠ 前回 ネグレクト。分娩後に授乳を確認　' + sub;   /* ★ 12/04 */
     if (sub.length > 90 && !/^⚠ 前回 ネグレクト/.test(sub)) sub = sub.slice(0, 90) + '…';
+    if (!done) { try { const _pr = pgTaskRisk(t); if (_pr) { o = { ...o, sub: null }; sub = `🚫 まだ打たない：${pgRiskText(_pr)}　` + sub; } } catch (e) {} }   // ★ 版0486：打つ前に見えるように
     if (o.sub) sub = o.sub(sub);   // ★ 版0412：40字で切っていたのを、折り返して読めるように90字まで
     const who = slot ? `<span style="color:#94a3b8;">受卵牛へ（ドナー</span> <span class="nui-mono" style="color:#e2e8f0;font-weight:700;">${esc(taskCowLabel(t.cowId, t.calfId))}</span> ${esc(nm(t.cowId))}<span style="color:#94a3b8;">の採卵に合わせる）</span>${showDate ? ' <span style="color:#ef4444;">' + md(t.date) + '</span>' : ''}<br><b style="color:#fbbf24;">🚫 ${esc(nm(t.cowId) || taskCowLabel(t.cowId, t.calfId))}本人には打たない</b>　${esc(sub.replace(/^受卵牛\s*/, ''))}` : '';
     return `<div class="nui-tr" style="opacity:${done ? .5 : 1};">
